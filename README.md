@@ -1,4 +1,4 @@
-# AmarDNS v1.0.27
+# AmarDNS v1.0.45
 
 **Autonomous Zero-GC Edge DNS Security Gateway & Threat Intelligence Engine in Rust**
 
@@ -16,7 +16,7 @@
 
 ## Overview
 
-**AmarDNS v1.0.27** is an enterprise-grade, asynchronous recursive DNS security resolver written in pure **Rust** (Edition 2024). It delivers high-throughput **DNS-over-HTTPS (DoH, RFC 8484)**, **DNS-over-HTTP/3 (DoH3, RFC 9114)**, **DNS-over-QUIC (DoQ, RFC 9250)**, **DNS-over-TLS (DoT, RFC 7858)**, and standard **UDP/TCP Port 53 (RFC 1035)** endpoints with native **End-to-End Encryption** and **DNSSEC Validation (RFC 4034/5155)**.
+**AmarDNS v1.0.45** is an enterprise-grade, asynchronous recursive DNS security resolver written in pure **Rust** (Edition 2024). It delivers high-throughput **DNS-over-HTTPS (DoH, RFC 8484)**, **DNS-over-HTTP/3 (DoH3, RFC 9114)**, **DNS-over-QUIC (DoQ, RFC 9250)**, **DNS-over-TLS (DoT, RFC 7858)**, and standard **UDP/TCP Port 53 (RFC 1035)** endpoints with native **End-to-End Encryption** and **DNSSEC Validation (RFC 4034/5155)**.
 
 Engineered with a **zero garbage-collection architecture**, AmarDNS indexes over **900,000 malicious domains in just 4 MB of RAM** and delivers sub-millisecond in-memory cache resolutions with automatic upstream hedging, cryptographic DNSSEC validation, singleflight deduplication, zstd-compressed response caching, and an 8-feature online heuristic threat classifier (Shannon entropy DGA detection, Markov bigram analysis, and logistic regression).
 
@@ -178,7 +178,7 @@ Incoming Query (DoH / DoH3 / DoQ / DoT / Plain 53)
 ### 9. Over-The-Air (OTA) Binary Updates & Self-Healing Watchdog
 - **Standardized Binary Path**: The active running AmarDNS engine is always located at `/amardns`.
 - **Automated Fallback Architecture**: Before applying an update, the current binary is automatically backed up to `/amardns.bak`. When a rollback or fallback is requested, `/amardns` is safely rotated to `/amardns-<version_number>` and `/amardns.bak` is restored to `/amardns`.
-- **Signed binary updates**. The in-place updater requires a SHA-256 checksum and verifies the architecture-specific Ed25519 signature when published. Set `REQUIRE_OTA_SIGNATURE=1` to require a signature for every update. The container image disables in-place updates by default. Roll out a new image to upgrade a container.
+- **Signed binary updates**. The in-place updater requires a SHA-256 checksum and requires the architecture-specific Ed25519 signature by default. Set `REQUIRE_OTA_SIGNATURE=0` only for a deliberate checksum-only migration. The container image disables in-place updates by default. Roll out a new image to upgrade a container.
 - **Safety Watchdog & Instant Auto-Recovery**: If `/amardns` is accidentally removed or corrupted, the built-in watchdog immediately intercepts the event, restores the software from the newest local archive (`/amardns-*`) or `/amardns.bak`, and triggers a fresh restart via `execve`.
 - **Software Lifecycle Management**: Full control from the interactive console (`software list`, `software remove <file>`, `software fallback`, `software prune`, `rm <file>`) and REST APIs (`/api/system/software`, `/api/system/software/remove`, `/api/system/software/prune`).
 - **Runtime Secrets**. Set `DNS_MASTER_KEY` and other credentials through the container environment.
@@ -303,6 +303,9 @@ AmarDNS falls back to GitHub on mirror request failures. The latest-release chec
 The release workflow signs both standalone binaries with the persistent Ed25519 key in the `AMARDNS_RELEASE_SIGNING_KEY` GitHub Actions secret. It checks both binaries against their published SHA-256 checksums and verifies the signatures against the embedded public key before publishing either signature. Keep the same key for subsequent releases so installed updaters can verify them.
 
 Installations that trust the previous public key need a one-time manual upgrade or container rollout to adopt the signing key introduced in v1.0.45.
+
+To publish a signed rebuild without changing the embedded application version, manually run **Build, Publish Docker Image & Release Binary** with a `patch_revision` and `patch_stage`. Revision `1` at application version `1.0.45` starts at `v1.0.45-patch.1-alpha`. Promote the same source commit to `beta` after repeatable protocol, update, and rollback checks. Use `ultimate` only after the target deployment and a representative load test meet the acceptance criteria. Increment the patch revision if the source changes after a stage is released. Each stage is a signed prerelease that preserves the original release and `latest` image. Select its full tag explicitly in the dashboard.
+
 
 ---
 

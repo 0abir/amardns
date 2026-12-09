@@ -85,30 +85,6 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Helper to decode percent-encoded strings (e.g. cookie values).
-fn url_decode(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
-}
-
 /// Generates a signed view token matching Node's generateToken function.
 pub fn generate_hmac_token(secret: &str, target_path: &str, ttl_secs: u64) -> String {
     let now = SystemTime::now()
@@ -133,7 +109,7 @@ pub fn generate_hmac_token(secret: &str, target_path: &str, ttl_secs: u64) -> St
     format!("{}{}{}", ts_hex, ttl_hex, sig_hex)
 }
 
-/// Generates a signed, short-lived admin session token for testing.
+/// Generates a signed, short-lived admin session token.
 #[allow(dead_code)]
 pub fn generate_admin_token(secret: &str, ttl_secs: u64) -> String {
     let now = SystemTime::now()
@@ -308,20 +284,7 @@ pub fn extract_auth_candidate(key_param: Option<&str>, headers: &HeaderMap) -> O
             }
         }
     }
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|h| h.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            let mut kv = part.splitn(2, '=');
-            if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-                let k = k.trim();
-                let v = v.trim();
-                if (k == "amardns_token" || k == "amardns_key" || k == "token" || k == "key")
-                    && !v.is_empty()
-                {
-                    return Some(url_decode(v));
-                }
-            }
-        }
-    }
+
     None
 }
 
@@ -361,18 +324,35 @@ pub fn check_auth(
         }
     }
 
-    // 2. Extract candidate key/token
-    let token = match extract_auth_candidate(key_param, headers) {
-        Some(t) => t,
-        None => return AuthRole::None,
-    };
-
-    // 3. Admin Authentication: ONLY the literal DNS_MASTER_KEY holder has supreme power and admin privileges.
-    // Generated tokens are strictly read-only across the entire site and can NEVER grant Admin access.
     let master_key = &state.config.dns_master_key;
-    if !master_key.is_empty() && constant_time_eq_str(&token, master_key) {
+    let mut session = None;
+    let mut view = None;
+    if let Some(cookie) = headers.get(header::COOKIE).and_then(|value| value.to_str().ok()) {
+        for (name, value) in cookie.split(';').filter_map(|part| part.trim().split_once('=')) {
+            match name {
+                "amardns_admin_session" => session = Some(value),
+                "amardns_view_session" => view = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let token = extract_auth_candidate(key_param, headers);
+    if let Some(explicit) = extract_auth_candidate(None, headers)
+        && !master_key.is_empty() && constant_time_eq_str(&explicit, master_key)
+    {
         return AuthRole::Admin;
     }
+    let browser_request = matches!(path, "/" | "/dashboard" | "/api/logs/stream")
+        || headers.get("x-amardns-session").is_some_and(|value| value == "1");
+    if browser_request && let Some(session) = session
+        && verify_admin_token(session, master_key)
+        && !state.is_token_revoked(session, u64::from_str_radix(&session[..8], 16).unwrap_or(0))
+    {
+        return AuthRole::Admin;
+    }
+    let Some(token) = token.or_else(|| view.map(str::to_owned)) else {
+        return AuthRole::None;
+    };
 
     // 4. View-Only Authentication: HMAC-signed tokens are strictly read-only.
     //    No hardcoded bypass strings — every token must carry a valid signature.
@@ -545,10 +525,10 @@ mod tests {
         config.dns_token_secret = "secret_token_key".to_string();
         let state = AppState::new(config);
 
-        // 1. Master key via path
+        // 1. Master key is rejected in URL paths
         let headers = HeaderMap::new();
         let role = check_auth(&state, Some("secret_master_key"), &headers, "/");
-        assert_eq!(role, AuthRole::Admin);
+        assert_eq!(role, AuthRole::None);
 
         // 2. Master key via Bearer authorization header
         let mut headers = HeaderMap::new();
@@ -662,16 +642,9 @@ mod tests {
             ),
             AuthRole::None
         );
-        // Only the literal DNS_MASTER_KEY holder has supreme power (AuthRole::Admin)
-        assert_eq!(
-            check_auth(
-                &state,
-                Some("secret_master_key"),
-                &HeaderMap::new(),
-                "/api/console/exec"
-            ),
-            AuthRole::Admin
-        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer secret_master_key".parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/api/console/exec"), AuthRole::Admin);
     }
 
     #[test]
@@ -680,31 +653,20 @@ mod tests {
         config.dns_master_key = "secret_master_key".to_string();
         config.dns_token_secret = "secret_token_key".to_string();
         let state = AppState::new(config);
-
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            "session=abc; amardns_token=secret_master_key; other=xyz"
-                .parse()
-                .unwrap(),
-        );
+        headers.insert(header::COOKIE, "amardns_token=secret_master_key".parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::None);
 
-        assert_eq!(
-            check_auth(&state, None, &headers, "/dashboard"),
-            AuthRole::Admin
-        );
+        let admin = generate_admin_token(&state.config.dns_master_key, 900);
+        headers.insert(header::COOKIE, format!("amardns_admin_session={admin}").parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::Admin);
+        assert_eq!(check_auth(&state, None, &headers, "/api/system/update"), AuthRole::None);
+        headers.insert("x-amardns-session", "1".parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/api/system/update"), AuthRole::Admin);
 
-        let mut headers_token = HeaderMap::new();
-        let view_token = generate_hmac_token(&state.config.dns_token_secret, "/dashboard", 3600);
-        headers_token.insert(
-            header::COOKIE,
-            format!("amardns_key={}", view_token).parse().unwrap(),
-        );
-
-        assert_eq!(
-            check_auth(&state, None, &headers_token, "/dashboard"),
-            AuthRole::View
-        );
+        let view = generate_hmac_token(&state.config.dns_token_secret, "/dashboard", 900);
+        headers.insert(header::COOKIE, format!("amardns_view_session={view}").parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::View);
     }
 
     #[test]

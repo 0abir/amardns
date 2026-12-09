@@ -874,9 +874,14 @@ impl AppState {
     }
 
     /// Compiles instant blocklist sources (fetching raw URLs concurrently and normalizing wildcard/apex rules).
-    pub async fn compile_instant_blocklist(&self, sources: Vec<String>) -> (usize, usize) {
+    pub async fn compile_instant_blocklist(&self, sources: Vec<String>, persist: bool) -> Result<(usize, usize), String> {
+        const MAX_SOURCES: usize = 32;
+        const MAX_RULES: usize = 200_000;
+        if sources.len() > MAX_RULES {
+            return Err("Too many instant blocklist rules".into());
+        }
         let mut new_exact = HashSet::new();
-        let mut new_wildcards = Vec::new();
+        let mut new_wildcards = HashSet::new();
         let mut valid_sources = Vec::new();
         let mut remote_urls = Vec::new();
 
@@ -890,7 +895,7 @@ impl AppState {
                 valid_sources.push(trimmed.to_string());
             } else if let Some(rule) = normalize_instant_block_line(trimmed) {
                 if rule.contains('*') {
-                    new_wildcards.push(rule);
+                    new_wildcards.insert(rule);
                 } else {
                     new_exact.insert(rule);
                 }
@@ -898,34 +903,35 @@ impl AppState {
             }
         }
 
+        if remote_urls.len() > MAX_SOURCES {
+            return Err("Too many remote instant blocklist sources".into());
+        }
         if !remote_urls.is_empty() {
             let client = crate::http_client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .unwrap_or_default();
-
-            let mut set = tokio::task::JoinSet::new();
-            for url in remote_urls {
-                let c = client.clone();
-                set.spawn(async move {
-                    match c.get(&url).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            resp.text().await.ok()
+                .map_err(|error| error.to_string())?;
+            for urls in remote_urls.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for url in urls {
+                    let client = client.clone();
+                    let url = url.clone();
+                    set.spawn(async move {
+                        let response = client.get(url).send().await.ok()?;
+                        crate::http_client::bounded_text(response, 4 * 1024 * 1024).await
+                    });
+                }
+                while let Some(result) = set.join_next().await {
+                    let body = result.ok().flatten()
+                        .ok_or("Instant blocklist source failed or exceeded 4 MiB")?;
+                    for rule in body.lines().filter_map(normalize_instant_block_line) {
+                        if rule.contains('*') {
+                            new_wildcards.insert(rule);
+                        } else {
+                            new_exact.insert(rule);
                         }
-                        _ => None,
-                    }
-                });
-            }
-
-            while let Some(res) = set.join_next().await {
-                if let Ok(Some(body)) = res {
-                    for line in body.lines() {
-                        if let Some(rule) = normalize_instant_block_line(line) {
-                            if rule.contains('*') {
-                                new_wildcards.push(rule);
-                            } else {
-                                new_exact.insert(rule);
-                            }
+                        if new_exact.len() + new_wildcards.len() > MAX_RULES {
+                            return Err("Too many instant blocklist rules".into());
                         }
                     }
                 }
@@ -935,14 +941,19 @@ impl AppState {
         let total_rules = new_exact.len() + new_wildcards.len();
         let total_sources = valid_sources.len();
 
+        if persist {
+            self.wal.save_instant_block_sources(&valid_sources)
+                .map_err(|error| format!("Could not persist instant blocklist sources: {error}"))?;
+        }
+
         *self.instant_block_domains.write() = new_exact;
-        *self.instant_block_wildcards.write() = new_wildcards;
+        *self.instant_block_wildcards.write() = new_wildcards.into_iter().collect();
         *self.instant_block_sources.write() = valid_sources;
 
         // Invalidate dedicated instant cache in 0ms (leaves main AeroCache intact!)
         self.instant_cache.invalidate_all();
 
-        (total_sources, total_rules)
+        Ok((total_sources, total_rules))
     }
 
     /// Flushes all in-memory caches across the engine (positive AeroCache, negative cache,
@@ -1479,27 +1490,16 @@ impl AppState {
             now_sec
         );
 
-        async fn fetch_feed_text(client: &reqwest::Client, urls: Vec<String>) -> Option<String> {
-            for url in &urls {
-                if let Ok(resp) = client.get(url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(text) = resp.text().await {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                return Some(text);
-                            }
-                        }
-                    }
-                }
-            }
-            None
+        async fn fetch_feed_text(client: &reqwest::Client, url: String, limit: usize) -> Option<String> {
+            let response = client.get(url).send().await.ok()?;
+            crate::http_client::bounded_text(response, limit).await
         }
 
         let (b_opt, w_opt, tb_opt, tw_opt) = tokio::join!(
-            fetch_feed_text(&client, vec![block_url_raw]),
-            fetch_feed_text(&client, vec![white_url_raw]),
-            fetch_feed_text(&client, vec![tb_url_raw]),
-            fetch_feed_text(&client, vec![tw_url_raw])
+            fetch_feed_text(&client, block_url_raw, 24 * 1024 * 1024),
+            fetch_feed_text(&client, white_url_raw, 4 * 1024 * 1024),
+            fetch_feed_text(&client, tb_url_raw, 4096),
+            fetch_feed_text(&client, tw_url_raw, 4096),
         );
 
         let mut expected_block = 0;
@@ -2200,8 +2200,8 @@ mod tests {
         assert_eq!(role, crate::security::auth::AuthRole::View);
 
         // 4. PulseDB WAL Storage Engine
-        state.wal.append_block("malicious-actor.xyz");
-        state.wal.append_whitelist("legitimate-service.org");
+        state.wal.append_block("malicious-actor.xyz").unwrap();
+        state.wal.append_whitelist("legitimate-service.org").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(state.wal.total_records() >= 2);
         assert_eq!(state.wal.dropped_entries.load(Ordering::Relaxed), 0);
@@ -2389,7 +2389,7 @@ mod tests {
             "||ad.*.net^".to_string(),
             "*.sub-only.org".to_string(),
         ];
-        let (src_cnt, rules_cnt) = state.compile_instant_blocklist(custom_rules).await;
+        let (src_cnt, rules_cnt) = state.compile_instant_blocklist(custom_rules, false).await.unwrap();
         assert_eq!(src_cnt, 4);
         assert_eq!(rules_cnt, 4);
 

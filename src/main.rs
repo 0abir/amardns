@@ -6,16 +6,7 @@ use tokio::signal;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-mod config;
-mod dns;
-mod factory_reset;
-mod http_client;
-mod security;
-mod server;
-mod state;
-mod storage;
-mod telemetry;
-mod ui;
+use amardns::{config, factory_reset, http_client, server, state, telemetry};
 
 use config::Config;
 use state::AppState;
@@ -45,26 +36,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Ensure in-place execve process transitions NEVER loop or bounce infinitely.
         let exec_guard = std::env::var("AMARDNS_EXEC_GUARD").is_ok();
 
-        if !exec_guard {
+        let in_place_enabled = !std::env::var("DISABLE_IN_PLACE_UPDATES")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        if !exec_guard && in_place_enabled {
             let current_exe = std::env::current_exe().ok();
             let is_running_data_bin = current_exe
                 .as_ref()
                 .map(|p| p == std::path::Path::new("/data/amardns"))
                 .unwrap_or(false);
 
-            if is_running_data_bin {
-                // If we were launched directly or updated into /data/amardns:
-                // Sync to base binary /amardns if writable to persist across restarts.
-                // NEVER execve /amardns — we are already running the live updated engine!
-                let base_bin = std::path::Path::new("/amardns");
-                if base_bin.exists() {
-                    let _ = std::fs::copy("/data/amardns", base_bin);
-                }
-            } else {
+            if !is_running_data_bin {
                 // We are running from /amardns (or local binary).
                 // Check if a persistent update exists on /data/amardns
                 let persistent_bin = std::path::Path::new("/data/amardns");
-                if persistent_bin.is_file() {
+                if persistent_bin.is_file()
+                    && server::api::system::verify_persistent_binary(persistent_bin).is_ok()
+                {
                     // Extract version from persistent binary via fast --version probe
                     let persistent_ver = std::process::Command::new(persistent_bin)
                         .arg("--version")
@@ -91,8 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let persistent_semver = parse_ver(ver_str);
                         let current_semver = parse_ver(env!("CARGO_PKG_VERSION"));
 
-                        if persistent_semver > current_semver {
-                            // /data/amardns is strictly newer than current base image: hand off via execve
+                        if persistent_semver >= current_semver {
+                            // A trusted same-version patch can supersede the base image.
                             use std::os::unix::process::CommandExt;
                             let _ = std::process::Command::new(persistent_bin)
                                 .args(std::env::args().skip(1))
@@ -100,8 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .env("AMARDNS_EXEC_GUARD", "1")
                                 .exec();
                         } else {
-                            // Current image is newer or identical: prune stale persistent binary
+                            // A newer base image supersedes the persistent update.
                             let _ = std::fs::remove_file(persistent_bin);
+                            let _ = std::fs::remove_file(persistent_bin.with_extension("sig"));
                         }
                     }
                 }
@@ -165,19 +153,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Cron helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve an IANA timezone name to a UTC offset in whole seconds **for the
-/// current moment**, correctly accounting for Daylight Saving Time.
-///
-/// Uses the full IANA timezone database via the `chrono-tz` crate.
-/// Returns `None` for unrecognised names so the caller can fall back to UTC.
-fn tz_offset_secs_now(tz_name: &str) -> Option<i64> {
-    use chrono::{Offset, TimeZone};
-    let tz: chrono_tz::Tz = tz_name.trim().parse().ok()?;
-    let utc_now = chrono::Utc::now();
-    let local = tz.from_utc_datetime(&utc_now.naive_utc());
-    Some(local.offset().fix().local_minus_utc() as i64)
-}
-
 /// Parse a `"M H * * *"` cron expression (minute, hour, wildcards for the
 /// remaining three fields). Returns `(minute, hour)` on success.
 fn parse_simple_cron(expr: &str) -> Option<(u32, u32)> {
@@ -198,34 +173,26 @@ fn parse_simple_cron(expr: &str) -> Option<(u32, u32)> {
     Some((minute, hour))
 }
 
-/// Compute how many seconds to sleep until the next wall-clock moment where
-/// the local time (adjusted by `tz_offset_secs`) matches `(target_hour,
-/// target_minute)`.
-///
-/// Returns `0` when we are already inside that minute so the caller fires
-/// immediately, then guard-sleeps 61 s to avoid double-firing.
-fn secs_until_next_cron(target_hour: u32, target_minute: u32, tz_offset_secs: i64) -> u64 {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    let local = now_unix + tz_offset_secs;
-    let cur_minute = ((local % 3600) / 60) as u32;
-    let cur_hour = ((local % 86400) / 3600) as u32;
-
-    if cur_minute == target_minute && cur_hour == target_hour {
-        return 0; // Fire immediately
-    }
-
-    let cur_secs_since_midnight = (local % 86400) as u32;
-    let target_secs_since_midnight = target_hour * 3600 + target_minute * 60;
-
-    if target_secs_since_midnight > cur_secs_since_midnight {
-        (target_secs_since_midnight - cur_secs_since_midnight) as u64
+/// Resolve the wall-clock schedule against the timezone rules of the firing day.
+fn next_cron_time(
+    now: jiff::Timestamp,
+    timezone: &jiff::tz::TimeZone,
+    hour: u32,
+    minute: u32,
+    last_fired_unix: u64,
+) -> Result<jiff::Timestamp, jiff::Error> {
+    let local = jiff::ZonedDateTime::new(now, timezone.clone());
+    let candidate = |date: jiff::civil::Date| {
+        date.at(hour as i8, minute as i8, 0, 0).to_zoned_datetime(timezone.clone())
+            .map(|zoned| zoned.timestamp())
+    };
+    let today = candidate(local.date())?;
+    if now.as_second() < today.as_second().saturating_add(60)
+        && last_fired_unix < today.as_second() as u64
+    {
+        Ok(today)
     } else {
-        // Target is earlier in the day — next occurrence is tomorrow.
-        (86400 - cur_secs_since_midnight + target_secs_since_midnight) as u64
+        candidate(local.date().tomorrow()?)
     }
 }
 
@@ -327,8 +294,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         let ib_sources = boot_state.instant_block_sources.read().clone();
         if !ib_sources.is_empty() {
             info!("[boot] Compiling {} saved instant blocker sources...", ib_sources.len());
-            let (srcs, rules) = boot_state.compile_instant_blocklist(ib_sources).await;
-            info!("[boot] Instant Blocker compiled: {} sources, {} rules", srcs, rules);
+            match boot_state.compile_instant_blocklist(ib_sources, false).await {
+                Ok((srcs, rules)) => info!("[boot] Instant Blocker compiled: {} sources, {} rules", srcs, rules),
+                Err(error) => warn!(%error, "Could not restore instant blocklist"),
+            }
         }
 
         info!("[boot] Triggering background threat feed ingestion queue...");
@@ -378,21 +347,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cron_tz = config.upstream_tz.clone();
     let cron_stamp = crate::factory_reset::cron_stamp_path(&config.db_path);
     tokio::spawn(async move {
-        // Resolve timezone offset at startup using the full IANA tz database
-        // (chrono-tz) with correct DST handling. Falls back to UTC on error.
-        let tz_offset_secs: i64 = match tz_offset_secs_now(&cron_tz) {
-            Some(s) => {
-                info!(
-                    "[cron] Timezone '{}' resolved to UTC{:+}s (DST-aware)",
-                    cron_tz, s
-                );
-                s
-            }
-            None => {
-                warn!("[cron] Unknown timezone '{}', falling back to UTC", cron_tz);
-                0
-            }
-        };
+        let timezone = jiff::tz::TimeZone::get(cron_tz.trim()).unwrap_or_else(|error| {
+            warn!(%error, timezone = %cron_tz, "Invalid cron timezone, using UTC");
+            jiff::tz::TimeZone::UTC
+        });
 
         // Attempt to parse the cron expression.
         match parse_simple_cron(&cron_expr) {
@@ -402,52 +360,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     cron_expr, target_hour, target_minute, cron_tz
                 );
                 loop {
-                    let secs = secs_until_next_cron(target_hour, target_minute, tz_offset_secs);
-                    if secs == 0 {
-                        // Already at the firing minute.  Check the stamp file to
-                        // prevent double-fire after a crash-restart inside the
-                        // 61-second guard window.
-                        let now_unix = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let last_fired = read_cron_stamp(&cron_stamp);
-                        if now_unix.saturating_sub(last_fired) < 90 {
-                            info!(
-                                "[cron] Skipping double-fire: already ran {}s ago (stamp file guard)",
-                                now_unix - last_fired
-                            );
-                            tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+                    let now = jiff::Timestamp::now();
+                    let firing = match next_cron_time(now, &timezone, target_hour, target_minute, read_cron_stamp(&cron_stamp)) {
+                        Ok(time) => time,
+                        Err(error) => {
+                            warn!(%error, "Could not resolve next cron occurrence");
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                             continue;
                         }
-                        info!(
-                            "[cron] Running threat feed, IANA root anchors, and upstream ranker sync (wall-clock cron)..."
-                        );
-                        write_cron_stamp(&cron_stamp);
-                        cron_state.trigger_background_feed_sync();
-                        cron_state.sync_dnssec_root_anchors().await;
-                        let _ = cron_state.upstreams.sync_and_rank().await;
-                        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
-                    } else {
-                        info!(
-                            "[cron] Next sync in {}h {}m (target {:02}:{:02} local '{}')",
-                            secs / 3600,
-                            (secs % 3600) / 60,
-                            target_hour,
-                            target_minute,
-                            cron_tz
-                        );
-                        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                        info!(
-                            "[cron] Running threat feed, IANA root anchors, and upstream ranker sync (wall-clock cron)..."
-                        );
-                        write_cron_stamp(&cron_stamp);
-                        cron_state.trigger_background_feed_sync();
-                        cron_state.sync_dnssec_root_anchors().await;
-                        let _ = cron_state.upstreams.sync_and_rank().await;
-                        // Guard sleep: move past the firing minute.
-                        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
-                    }
+                    };
+                    let delay = firing.as_second().saturating_sub(now.as_second()).max(0) as u64;
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    write_cron_stamp(&cron_stamp);
+                    info!("[cron] Running threat feeds, IANA root anchors, and upstream ranking");
+                    cron_state.trigger_background_feed_sync();
+                    cron_state.sync_dnssec_root_anchors().await;
+                    let _ = cron_state.upstreams.sync_and_rank().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(61)).await;
                 }
             }
             None => {
@@ -883,4 +812,27 @@ async fn shutdown_signal(state: Arc<AppState>) {
 
     // Immediately trigger graceful shutdown across all SSE streams and DoT listeners
     state.trigger_shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_uses_offset_on_firing_day_and_fires_once_in_repeated_hour() {
+        let tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let before_gap = "2026-03-08T06:50:00Z".parse().unwrap();
+        assert_eq!(
+            next_cron_time(before_gap, &tz, 2, 30, 0).unwrap(),
+            "2026-03-08T07:30:00Z".parse().unwrap()
+        );
+        let before_repeat = "2026-11-01T05:00:00Z".parse().unwrap();
+        let first = next_cron_time(before_repeat, &tz, 1, 30, 0).unwrap();
+        assert_eq!(first, "2026-11-01T05:30:00Z".parse().unwrap());
+        let repeated = "2026-11-01T06:15:00Z".parse().unwrap();
+        assert_eq!(
+            next_cron_time(repeated, &tz, 1, 30, first.as_second() as u64).unwrap(),
+            "2026-11-02T06:30:00Z".parse().unwrap()
+        );
+    }
 }

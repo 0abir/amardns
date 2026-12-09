@@ -267,105 +267,64 @@ impl WalStorage {
 
     // ─── Config mutations (direct write — rare admin ops, must be durable) ─────
 
-    pub fn append_block(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("+B:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
+    fn append_config(&self, records: impl IntoIterator<Item = String>) -> std::io::Result<()> {
+        if self.file_path.as_str() == ":memory:" || self.file_path.is_empty() {
+            return Ok(());
         }
+        let mut lock = self.writer.lock().map_err(|_| std::io::Error::other("WAL writer lock poisoned"))?;
+        let file = lock.as_mut().ok_or_else(|| std::io::Error::other("WAL is unavailable"))?;
+        let start = file.metadata()?.len();
+        let mut count = 0;
+        let written = (|| {
+            for line in records {
+                let crc = line_checksum(&line);
+                writeln!(file, "{line} #crc={crc:08x}")?;
+                count += 1;
+            }
+            if count > 0 { file.sync_data() } else { Ok(()) }
+        })();
+        if let Err(error) = written {
+            if let Err(rollback) = file.set_len(start).and_then(|_| file.sync_data()) {
+                tracing::error!(%rollback, "Could not roll back failed configuration WAL write");
+                *lock = None;
+            }
+            return Err(error);
+        }
+        self.total_records.fetch_add(count, Ordering::Relaxed);
+        Ok(())
     }
 
-    pub fn append_whitelist(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("+W:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn append_block(&self, domain: &str) -> std::io::Result<()> {
+        self.append_config([format!("+B:{domain}")])
     }
 
-    pub fn append_unblock(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("-B:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn append_whitelist(&self, domain: &str) -> std::io::Result<()> {
+        self.append_config([format!("+W:{domain}")])
     }
 
-    pub fn append_unwhitelist(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("-W:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn append_bypass(&self, domain: &str) -> std::io::Result<()> {
+        self.append_config([format!("+BP:{domain}")])
     }
 
-    pub fn append_bypass(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("+BP:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn add_rules<'a>(
+        &self, kind: &'static str, domains: impl IntoIterator<Item = &'a str>,
+    ) -> std::io::Result<()> {
+        self.append_config(domains.into_iter().map(|domain| format!("+{kind}:{domain}")))
     }
 
-    pub fn append_unbypass(&self, domain: &str) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("-BP:{}", domain);
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn remove_rules<'a>(
+        &self, kind: &'static str, domains: impl IntoIterator<Item = &'a str>,
+    ) -> std::io::Result<()> {
+        self.append_config(domains.into_iter().map(|domain| format!("-{kind}:{domain}")))
     }
 
-    pub fn append_instant_block_state(&self, enabled: bool) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let line = format!("+IS_ENABLE:{}", if enabled { "1" } else { "0" });
-                let crc = line_checksum(&line);
-                let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                let _ = f.flush();
-                self.total_records.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn append_instant_block_state(&self, enabled: bool) -> std::io::Result<()> {
+        self.append_config([format!("+IS_ENABLE:{}", u8::from(enabled))])
     }
 
-    pub fn save_instant_block_sources(&self, sources: &[String]) {
-        if let Ok(mut lock) = self.writer.lock() {
-            if let Some(f) = lock.as_mut() {
-                let clear_line = "!IS_SRC_CLEAR";
-                let crc = line_checksum(clear_line);
-                let _ = writeln!(f, "{} #crc={:08x}", clear_line, crc);
-                for src in sources {
-                    let line = format!("+IS_SRC:{}", src);
-                    let crc = line_checksum(&line);
-                    let _ = writeln!(f, "{} #crc={:08x}", line, crc);
-                }
-                let _ = f.flush();
-                self.total_records.fetch_add(1 + sources.len() as u64, Ordering::Relaxed);
-            }
-        }
+    pub fn save_instant_block_sources(&self, sources: &[String]) -> std::io::Result<()> {
+        self.append_config(std::iter::once("!IS_SRC_CLEAR".to_string())
+            .chain(sources.iter().map(|source| format!("+IS_SRC:{source}"))))
     }
     // ─── Stats and maintenance ─────────────────────────────────────────────────
 
@@ -693,6 +652,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persistent_rule_write_fails_when_the_wal_cannot_open() {
+        let directory = std::env::temp_dir();
+        let wal = WalStorage::new(directory.to_str().unwrap());
+        assert!(wal.append_block("blocked.example").is_err());
+        assert_eq!(wal.total_records(), 0);
+    }
+
+    #[test]
     fn test_wal_checksum_and_record_recovery_roundtrip() {
         let temp_dir = std::env::temp_dir().join(format!(
             "amardns_wal_test_{}_{}",
@@ -714,20 +681,20 @@ mod tests {
             assert!(wal.is_open());
 
             // 1. Add blocks and whitelists
-            wal.append_block("malware.com");
-            wal.append_block("ad.doubleclick.net");
-            wal.append_unblock("ad.doubleclick.net"); // removed
-            wal.append_whitelist("trusted.org");
-            wal.append_whitelist("apple.com");
-            wal.append_unwhitelist("apple.com"); // removed
-            wal.append_bypass("trusted-isp.net");
-            wal.append_bypass("*.bypass.org");
-            wal.append_unbypass("*.bypass.org"); // removed
-            wal.append_instant_block_state(true);
+            wal.append_block("malware.com").unwrap();
+            wal.append_block("ad.doubleclick.net").unwrap();
+            wal.remove_rules("B", ["ad.doubleclick.net"]).unwrap(); // removed
+            wal.append_whitelist("trusted.org").unwrap();
+            wal.append_whitelist("apple.com").unwrap();
+            wal.remove_rules("W", ["apple.com"]).unwrap(); // removed
+            wal.append_bypass("trusted-isp.net").unwrap();
+            wal.append_bypass("*.bypass.org").unwrap();
+            wal.remove_rules("BP", ["*.bypass.org"]).unwrap(); // removed
+            wal.append_instant_block_state(true).unwrap();
             wal.save_instant_block_sources(&[
                 "*.tracker.com".to_string(),
                 "https://example.com/block.txt".to_string(),
-            ]);
+            ]).unwrap();
 
             // 2. Inject a corrupt line with bad CRC directly to the file
             if let Ok(mut f) = OpenOptions::new().append(true).open(&wal_path) {

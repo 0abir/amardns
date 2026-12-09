@@ -41,21 +41,6 @@ env:
   ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION: node24
 
 jobs:
-  audit:
-    name: RustSec Security Audit
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-
-      - name: Run Cargo Audit against RustSec Advisory Database
-        run: cargo audit
-
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest

@@ -183,6 +183,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/system/update", post(self_update_handler))
         .route("/api/system/update/", post(self_update_handler))
         .route("/api/system/update/{key}", post(self_update_key_handler))
+        .route("/api/system/update/runtime", get(update_runtime))
         .route("/api/system/update/check", get(self_update_check_handler))
         .route("/api/system/update/check/", get(self_update_check_handler))
         .route(
@@ -477,13 +478,15 @@ pub async fn handle_toggle_instant_block(
         )
             .into_response();
     }
+    if let Err(error) = state.wal.append_instant_block_state(payload.enabled) {
+        return super::rules::persistence_error(error);
+    }
     state
         .instant_block_enabled
         .store(payload.enabled, Ordering::Relaxed);
     state
         .block_facebook
         .store(payload.enabled, Ordering::Relaxed);
-    state.wal.append_instant_block_state(payload.enabled);
 
     // Industrial-grade rule execution: Flush all caches immediately and reload feeds/rules
     // to prevent any collision between active/released rules and stale cache entries.
@@ -534,8 +537,10 @@ pub async fn handle_save_instant_block_sources(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let (sources_cnt, rules_cnt) = state.compile_instant_blocklist(lines).await;
-    state.wal.save_instant_block_sources(&state.instant_block_sources.read());
+    let (sources_cnt, rules_cnt) = match state.compile_instant_blocklist(lines, true).await {
+        Ok(counts) => counts,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"ok": false, "error": error}))).into_response(),
+    };
     state.flush_all_caches().await;
     state.trigger_background_feed_sync();
     state.log_action(
@@ -579,7 +584,10 @@ pub async fn handle_sync_instant_block_sources(
             .into_response();
     }
     let current_sources = state.instant_block_sources.read().clone();
-    let (sources_cnt, rules_cnt) = state.compile_instant_blocklist(current_sources).await;
+    let (sources_cnt, rules_cnt) = match state.compile_instant_blocklist(current_sources, false).await {
+        Ok(counts) => counts,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"ok": false, "error": error}))).into_response(),
+    };
     state.flush_all_caches().await;
     state.trigger_background_feed_sync();
     Json(serde_json::json!({
@@ -618,10 +626,12 @@ pub async fn handle_clear_instant_block_sources(
         )
             .into_response();
     }
+    if let Err(error) = state.wal.save_instant_block_sources(&[]) {
+        return super::rules::persistence_error(error);
+    }
     state.instant_block_sources.write().clear();
     state.instant_block_domains.write().clear();
     state.instant_block_wildcards.write().clear();
-    state.wal.save_instant_block_sources(&[]);
     state.flush_all_caches().await;
     state.trigger_background_feed_sync();
     state.log_action("instant_block_cleared", "admin");
@@ -1710,7 +1720,7 @@ async fn handle_self_update_check(
     match fetch_release_metadata(&client, "/releases/latest").await {
         Ok(json) => {
             let tag = json["tag_name"].as_str().unwrap_or("unknown");
-            let has_update = tag.trim_start_matches('v') != current_version;
+            let has_update = release_version_tuple(tag) > release_version_tuple(current_version);
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1767,6 +1777,24 @@ async fn handle_self_update_releases(
     }
 }
 
+fn process_epoch() -> &'static str {
+    static EPOCH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos().to_string()
+    });
+    EPOCH.as_str()
+}
+
+async fn update_runtime(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_auth(&state, None, &headers, "/api/system/update/runtime").is_admin() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(serde_json::json!({
+        "current_version": env!("CARGO_PKG_VERSION"),
+        "process_epoch": process_epoch(),
+    })).into_response()
+}
+
 async fn handle_self_update(
     state: &Arc<AppState>,
     key: Option<&str>,
@@ -1787,9 +1815,15 @@ async fn handle_self_update(
         .and_then(|p| p.version.as_deref().or(p.tag.as_deref()));
 
     match perform_download_and_install(target_ver).await {
-        Ok(msg) => (
+        Ok(installed) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "message": msg, "restarting": true })),
+            Json(serde_json::json!({
+                "ok": true,
+                "message": installed.message,
+                "installed_version": installed.version,
+                "previous_epoch": process_epoch(),
+                "restarting": true
+            })),
         )
             .into_response(),
         Err(e) => (
@@ -1815,11 +1849,13 @@ async fn handle_self_rollback(
     }
 
     match perform_rollback().await {
-        Ok(msg) => (
+        Ok(restored) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
-                "message": msg,
+                "message": restored.message,
+                "installed_version": restored.version,
+                "previous_epoch": process_epoch(),
                 "restarting": true
             })),
         )
@@ -2003,38 +2039,6 @@ pub struct SoftwareBinaryInfo {
     pub age_str: String,
 }
 
-/// Detect the version string of an on-disk AmarDNS binary.
-fn detect_binary_version(path: &std::path::Path) -> Option<String> {
-    let fname = path.file_name().and_then(|n| n.to_str())?;
-    if fname.starts_with("amardns-") {
-        let suffix = fname.trim_start_matches("amardns-");
-        if !suffix.is_empty() {
-            return Some(if suffix.starts_with('v') {
-                suffix.to_string()
-            } else {
-                format!("v{}", suffix)
-            });
-        }
-    }
-
-    // Try fast inspection by executing --version
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if line.contains("AmarDNS") {
-                if let Some(v_part) = line.split_whitespace().last() {
-                    return Some(v_part.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Scans local filesystems for all AmarDNS binaries, backups, and version archives.
 pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
     let mut list = Vec::new();
@@ -2057,7 +2061,11 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
                 };
 
                 // Only consider amardns binaries and backups
-                if !file_name.starts_with("amardns") {
+                let archive_version = file_name.strip_prefix("amardns-")
+                    .filter(|version| release_version_tuple(version).is_some());
+                if !matches!(file_name.as_str(), "amardns" | "amardns.bak" | "amardns.download")
+                    && archive_version.is_none()
+                {
                     continue;
                 }
 
@@ -2085,9 +2093,9 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default();
                         let secs = duration.as_secs();
-                        let iso = match chrono::DateTime::from_timestamp(secs as i64, 0) {
-                            Some(dt) => dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                            None => "unknown".to_string(),
+                        let iso = match jiff::Timestamp::new(secs as i64, 0) {
+                            Ok(dt) => dt.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                            Err(_) => "unknown".to_string(),
                         };
                         let age = match time.elapsed() {
                             Ok(el) => {
@@ -2110,30 +2118,21 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
                 };
 
                 let (status, version) = if path_str == "/amardns" {
-                    ("ACTIVE / RUNNING".to_string(), current_pkg_version.clone())
-                } else if path_str == "/amardns.bak" {
-                    let ver = detect_binary_version(&path).unwrap_or_else(|| "backup".to_string());
-                    ("BACKUP / FALLBACK".to_string(), ver)
-                } else if file_name.starts_with("amardns-") {
-                    let ver =
-                        detect_binary_version(&path).unwrap_or_else(|| "archived".to_string());
-                    ("ARCHIVED".to_string(), ver)
+                    ("ACTIVE / RUNNING", current_pkg_version.clone())
+                } else if file_name == "amardns.bak" {
+                    ("BACKUP / FALLBACK", "backup".to_string())
+                } else if let Some(version) = archive_version {
+                    ("ARCHIVED", format!("v{}", version.trim_start_matches('v')))
                 } else if path_str == "/data/amardns" {
-                    (
-                        "LEGACY PERSISTENT".to_string(),
-                        detect_binary_version(&path).unwrap_or_else(|| "legacy".to_string()),
-                    )
+                    ("PERSISTENT", "persistent".to_string())
                 } else {
-                    (
-                        "STAGED / TEMP".to_string(),
-                        detect_binary_version(&path).unwrap_or_else(|| "temp".to_string()),
-                    )
+                    ("STAGED / TEMP", "temp".to_string())
                 };
 
                 list.push(SoftwareBinaryInfo {
                     name: file_name,
                     path: path_str,
-                    status,
+                    status: status.to_owned(),
                     version,
                     size_bytes,
                     size_mb,
@@ -2166,7 +2165,13 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
 
 /// Fallback / Rollback: restores /amardns.bak to /amardns, and archives
 /// the current /amardns to /amardns-<version_number>.
-pub async fn perform_rollback() -> Result<String, String> {
+static BINARY_CHANGE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+
+pub async fn perform_rollback() -> Result<InstalledUpdate, String> {
+    let operation = BINARY_CHANGE.clone().try_lock_owned()
+        .map_err(|_| "Another binary update or rollback is in progress".to_string())?;
+
     let active_bin = std::path::Path::new("/amardns");
     let backup_bin = std::path::Path::new("/amardns.bak");
 
@@ -2197,30 +2202,25 @@ pub async fn perform_rollback() -> Result<String, String> {
     let current_version = env!("CARGO_PKG_VERSION").trim_start_matches('v');
     let archive_path = format!("/amardns-{}", current_version);
 
-    if active_bin.is_file() {
-        let _ = std::fs::rename(active_bin, &archive_path).or_else(|_| {
-            std::fs::copy(active_bin, &archive_path)?;
-            std::fs::remove_file(active_bin)
-        });
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o755));
-        }
-        tracing::info!(
-            "[system] Rollback: archived current binary /amardns -> {}",
-            archive_path
-        );
-    }
+    let staged = StagedBinary(std::path::PathBuf::from(format!("/amardns.rollback-{}", unique_stage_suffix())));
+    let data = std::fs::read(&fallback_source)
+        .map_err(|error| format!("Could not read rollback candidate: {error}"))?;
+    stage_binary_file(&staged.0, &data, true)?;
+    let restored_version = probe_installed_version(&staged.0).await?;
 
-    // 3. Copy fallback source into /amardns
-    std::fs::copy(&fallback_source, active_bin)
-        .map_err(|e| format!("Failed to restore {:?} to /amardns: {}", fallback_source, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(active_bin, std::fs::Permissions::from_mode(0o755));
+    if active_bin.is_file() {
+        archive_binary(active_bin, std::path::Path::new(&archive_path))
+            .map_err(|error| format!("Could not archive current binary: {error}"))?;
     }
+    for path in ["/data/amardns", "/data/amardns.sig"] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not clear persistent update {path}: {error}")),
+        }
+    }
+    std::fs::rename(&staged.0, active_bin)
+        .map_err(|error| format!("Could not restore rollback binary: {error}"))?;
 
     let source_display = fallback_source.to_string_lossy().to_string();
     tracing::info!(
@@ -2229,11 +2229,9 @@ pub async fn perform_rollback() -> Result<String, String> {
         archive_path
     );
 
-    // Prune persistent binary so it does not conflict with rollback
-    let _ = std::fs::remove_file("/data/amardns");
-
     // 4. Trigger in-place execve restart into /amardns
-    tokio::spawn(async {
+    tokio::spawn(async move {
+        let _operation = operation;
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         tracing::info!("[system] Rollback: in-place restart into /amardns via execve...");
         #[cfg(unix)]
@@ -2251,10 +2249,10 @@ pub async fn perform_rollback() -> Result<String, String> {
         std::process::exit(0);
     });
 
-    Ok(format!(
-        "Rollback successful: active binary archived as '{}', fallback '{}' restored as /amardns. Restarting in-place...",
-        archive_path, source_display
-    ))
+    Ok(InstalledUpdate {
+        message: format!("Restored {source_display} to /amardns. In-place restart triggered."),
+        version: restored_version,
+    })
 }
 
 /// Removes a software binary or version archive.
@@ -2451,10 +2449,8 @@ pub struct RemoteReleaseInfo {
 }
 
 fn format_relative_time_str(rfc3339_str: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339_str) {
-        let now = chrono::Utc::now();
-        let diff = now.signed_duration_since(dt.with_timezone(&chrono::Utc));
-        let secs = diff.num_seconds();
+    if let Ok(dt) = rfc3339_str.parse::<jiff::Timestamp>() {
+        let secs = jiff::Timestamp::now().as_second() - dt.as_second();
         if secs < 60 {
             "just now".to_string()
         } else if secs < 3600 {
@@ -2469,6 +2465,12 @@ fn format_relative_time_str(rfc3339_str: &str) -> String {
     } else {
         "unknown".to_string()
     }
+}
+
+fn release_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(version)
 }
 
 const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/0abir/amardns";
@@ -2617,19 +2619,8 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
         let prerelease = rel["prerelease"].as_bool().unwrap_or(false);
         let html_url = rel["html_url"].as_str().unwrap_or("").to_string();
 
-        let has_binary = rel["assets"]
-            .as_array()
-            .map(|assets| {
-                assets.iter().any(|a| {
-                    let n = a["name"].as_str().unwrap_or("");
-                    if is_arm64 {
-                        n == "amardns-arm64" || n == "amardns-linux-arm64" || n == "amardns"
-                    } else {
-                        n == "amardns" || n == "amardns-linux-amd64"
-                    }
-                })
-            })
-            .unwrap_or(false);
+        let has_binary = rel["assets"].as_array()
+            .and_then(|assets| release_binary_name(assets, is_arm64)).is_some();
 
         let is_current =
             tag == current_pkg_ver || tag.trim_start_matches('v') == env!("CARGO_PKG_VERSION");
@@ -2714,8 +2705,105 @@ pub fn verify_release_signature(
     }
 }
 
+fn release_binary_name(assets: &[serde_json::Value], arm64: bool) -> Option<&'static str> {
+    let names = if arm64 { ["amardns-arm64", "amardns-linux-arm64"] }
+        else { ["amardns", "amardns-linux-amd64"] };
+    names.into_iter().find(|name| {
+        let checksum = format!("{name}.sha256");
+        assets.iter().any(|asset| asset["name"] == *name)
+            && assets.iter().any(|asset| asset["name"] == checksum)
+    })
+}
+
+const MAX_RELEASE_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RELEASE_SIGNATURE_BYTES: usize = 4096;
+
+#[doc(hidden)]
+pub fn verify_persistent_binary(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+    fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        if bytes.len() > limit {
+            return Err(format!("{} exceeds its size limit", path.display()));
+        }
+        Ok(bytes)
+    }
+    let signature = read_bounded(&path.with_extension("sig"), MAX_RELEASE_SIGNATURE_BYTES)?;
+    let binary = read_bounded(path, MAX_RELEASE_BINARY_BYTES)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &binary);
+    let digest_hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    verify_release_signature(&binary, &digest_hex, &signature, None)
+}
+
+struct StagedBinary(std::path::PathBuf);
+
+impl Drop for StagedBinary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn unique_stage_suffix() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos()
+}
+
+async fn probe_installed_version(path: &std::path::Path) -> Result<String, String> {
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10),
+        tokio::process::Command::new(path).arg("--verify").kill_on_drop(true).output())
+        .await.map_err(|_| "Binary pre-flight timed out".to_string())?
+        .map_err(|error| format!("Binary pre-flight failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Binary pre-flight exited with {}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.trim().strip_prefix("AMARDNS_OK:")
+        .and_then(|line| line.rsplit_once("(v"))
+        .and_then(|(_, suffix)| suffix.strip_suffix(')'))
+        .filter(|version| release_version_tuple(version).is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| "Binary pre-flight did not report a valid embedded version".to_string())
+}
+
+fn archive_binary(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    let temp = StagedBinary(target.with_extension(format!("stage-{}", unique_stage_suffix())));
+    std::fs::copy(source, &temp.0)?;
+    std::fs::File::open(&temp.0)?.sync_all()?;
+    std::fs::rename(&temp.0, target)
+}
+
+fn stage_binary_file(path: &std::path::Path, bytes: &[u8], executable: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if executable { 0o755 } else { 0o600 });
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    let mut file = options.open(path).map_err(|error| format!("Cannot stage {}: {error}", path.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("Cannot write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct InstalledUpdate {
+    pub message: String,
+    pub version: String,
+}
+
 /// Download, verify, and install binary (latest or specific target version) to /amardns, backing up current to /amardns.bak.
-pub async fn perform_download_and_install(target_version: Option<&str>) -> Result<String, String> {
+pub async fn perform_download_and_install(target_version: Option<&str>) -> Result<InstalledUpdate, String> {
+    let operation = BINARY_CHANGE.clone().try_lock_owned()
+        .map_err(|_| "Another binary update or rollback is in progress".to_string())?;
+
     if std::env::var("DISABLE_IN_PLACE_UPDATES")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -2754,35 +2842,18 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         .as_array()
         .ok_or_else(|| "No assets attached to release".to_string())?;
 
-    let is_arm64 = std::env::consts::ARCH == "aarch64";
-    let expected_sig_name = if is_arm64 { "amardns-arm64.sig" } else { "amardns.sig" };
-    let has_signature = assets.iter().any(|asset| asset["name"].as_str() == Some(expected_sig_name));
-    let require_signature = std::env::var("REQUIRE_OTA_SIGNATURE")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let name = release_binary_name(assets, std::env::consts::ARCH == "aarch64")
+        .ok_or_else(|| format!("Release {tag_name} has no compatible binary and checksum"))?;
+    let expected_sig_name = format!("{name}.sig");
+    let has_signature = assets.iter().any(|asset| asset["name"] == expected_sig_name);
+    let require_signature = !std::env::var("REQUIRE_OTA_SIGNATURE")
+        .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"));
     if require_signature && !has_signature {
         return Err(format!("Update refused: release is missing {expected_sig_name}"));
     }
 
-    let binary_asset = assets
-        .iter()
-        .find(|a| {
-            let name = a["name"].as_str().unwrap_or("");
-            if is_arm64 {
-                name == "amardns-arm64" || name == "amardns-linux-arm64" || name == "amardns"
-            } else {
-                name == "amardns" || name == "amardns-linux-amd64"
-            }
-        })
-        .ok_or_else(|| {
-            format!(
-                "No compatible static binary asset found in release {}",
-                tag_name
-            )
-        })?;
-
-    let name = binary_asset["name"].as_str().ok_or("Missing binary asset name")?;
     let bin_bytes = fetch_release_bytes(
-        &client, &format!("/download/{tag_name}/{name}"), GITHUB_RELEASE_FILES, 64 * 1024 * 1024,
+        &client, &format!("/download/{tag_name}/{name}"), GITHUB_RELEASE_FILES, MAX_RELEASE_BINARY_BYTES,
     ).await?;
 
     if bin_bytes.len() < 500_000 {
@@ -2792,24 +2863,7 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         ));
     }
 
-    // MANDATORY Cryptographic Checksum Verification (Pre-execution gate)
-    let expected_sha_name = if is_arm64 {
-        "amardns-arm64.sha256"
-    } else {
-        "amardns.sha256"
-    };
-    let sha_asset = assets
-        .iter()
-        .find(|a| {
-            let n = a["name"].as_str().unwrap_or("");
-            n == expected_sha_name || n == "amardns.sha256"
-        })
-        .ok_or_else(|| {
-            "Security violation: Release has no published SHA256 checksum asset. Update refused."
-                .to_string()
-        })?;
-
-    let sha_name = sha_asset["name"].as_str().ok_or("Missing checksum asset name")?;
+    let sha_name = format!("{name}.sha256");
     let sha_bytes = fetch_release_bytes(
         &client, &format!("/download/{tag_name}/{sha_name}"), GITHUB_RELEASE_FILES, 4096,
     ).await?;
@@ -2840,15 +2894,17 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         actual_sha
     );
 
-    if has_signature {
+    let signature = if has_signature {
         let sig_raw = fetch_release_bytes(
-            &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, 4096,
+            &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, MAX_RELEASE_SIGNATURE_BYTES,
         ).await?;
         verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
         tracing::info!("[update] Ed25519 release signature verified");
+        Some(sig_raw)
     } else {
         tracing::warn!("[update] Release has no Ed25519 signature. Verified SHA-256 checksum.");
-    }
+        None
+    };
 
     let (target_bin, tmp_bin, backup_bin) = {
         let root_writable = std::fs::OpenOptions::new()
@@ -2876,75 +2932,58 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         }
     };
 
-    std::fs::write(tmp_bin, &bin_bytes)
-        .map_err(|e| format!("Failed to write binary to {}: {}", tmp_bin, e))?;
+    let tmp_bin = std::path::PathBuf::from(format!("{tmp_bin}-{}", unique_stage_suffix()));
+    let staged = StagedBinary(tmp_bin);
+    stage_binary_file(&staged.0, &bin_bytes, true)?;
 
-    #[cfg(unix)]
+    let installed_version = probe_installed_version(&staged.0).await?;
+    if release_version_tuple(tag_name.split('-').next().unwrap_or_default())
+        != release_version_tuple(&installed_version)
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(tmp_bin, std::fs::Permissions::from_mode(0o755));
-    }
-
-    // Execute sandboxed pre-flight verification test on downloaded binary before swapping
-    let verify_check = std::process::Command::new(tmp_bin).arg("--verify").output();
-
-    match verify_check {
-        Ok(out)
-            if out.status.success()
-                && String::from_utf8_lossy(&out.stdout).contains("AMARDNS_OK") =>
-        {
-            tracing::info!("[update] Pre-flight binary verification passed successfully.");
-        }
-        Ok(out) => {
-            let _ = std::fs::remove_file(tmp_bin);
-            let err_msg = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "Pre-flight verification failed (exit code {:?}): {}. Update aborted, running production binary untouched.",
-                out.status.code(),
-                err_msg.trim()
-            ));
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(tmp_bin);
-            return Err(format!(
-                "Pre-flight binary execution failed: {}. Binary is corrupted or incompatible. Update aborted, running production binary untouched.",
-                e
-            ));
-        }
+        return Err("Release tag and embedded binary version differ".into());
     }
 
     // Rotate: current target -> backup
     if std::path::Path::new(target_bin).exists() {
-        let _ = std::fs::copy(target_bin, backup_bin);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(backup_bin, std::fs::Permissions::from_mode(0o755));
-        }
+        archive_binary(std::path::Path::new(target_bin), std::path::Path::new(backup_bin))
+            .map_err(|error| format!("Failed to save rollback binary: {error}"))?;
         tracing::info!("[update] Backed up current binary to {}", backup_bin);
     }
 
-    if let Err(error) = std::fs::rename(tmp_bin, target_bin) {
-        let _ = std::fs::remove_file(tmp_bin);
-        return Err(format!("Failed to atomically install binary to {target_bin}: {error}"));
-    }
+    let persistent_target = std::path::Path::new("/data/amardns");
+    let persistent_sig = persistent_target.with_extension("sig");
+    let staged_persistent = if let Some(signature) = signature.as_ref()
+        && std::path::Path::new("/data").is_dir()
+    {
+        let suffix = unique_stage_suffix();
+        let binary = StagedBinary(std::path::PathBuf::from(format!("/data/amardns.download-{suffix}")));
+        let sig = StagedBinary(std::path::PathBuf::from(format!("/data/amardns.sig-{suffix}")));
+        if target_bin != "/data/amardns" {
+            stage_binary_file(&binary.0, &bin_bytes, true)?;
+        }
+        stage_binary_file(&sig.0, signature, false)?;
+        Some((binary, sig))
+    } else {
+        None
+    };
 
-    // If installed to /amardns and persistent /data volume exists, mirror to /data/amardns for persistence
-    if target_bin == "/amardns" && std::path::Path::new("/data").is_dir() {
-        let persistent_target = "/data/amardns";
-        if std::fs::copy(target_bin, persistent_target).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    persistent_target,
-                    std::fs::Permissions::from_mode(0o755),
-                );
+    std::fs::rename(&staged.0, target_bin)
+        .map_err(|error| format!("Could not install binary at {target_bin}: {error}"))?;
+    if let Some((binary, sig)) = staged_persistent {
+        let persisted = (|| -> std::io::Result<()> {
+            if target_bin != "/data/amardns" {
+                std::fs::rename(&binary.0, persistent_target)?;
             }
-            tracing::info!(
-                "[update] Mirrored updated binary to persistent volume {}",
-                persistent_target
-            );
+            std::fs::rename(&sig.0, &persistent_sig)?;
+            #[cfg(unix)]
+            std::fs::File::open("/data")?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = persisted {
+            if let Err(restore_error) = std::fs::copy(backup_bin, target_bin) {
+                tracing::error!(%restore_error, "Could not restore previous binary after persistence failure");
+            }
+            return Err(format!("Could not persist the signed update: {error}"));
         }
     }
 
@@ -2956,6 +2995,7 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
 
     let target_bin_str = target_bin.to_string();
     tokio::spawn(async move {
+        let _operation = operation;
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         tracing::info!(
             "[system] Hot-restarting AmarDNS into new {} binary via in-place execve...",
@@ -2980,12 +3020,13 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         std::process::exit(0);
     });
 
-    Ok(format!(
-        "Successfully upgraded to {} ({:.2} MB). Previous binary saved to {}. In-place restart triggered.",
-        tag_name,
-        bin_bytes.len() as f64 / 1_048_576.0,
-        backup_bin
-    ))
+    Ok(InstalledUpdate {
+        message: format!(
+            "Installed {} ({:.2} MiB). In-place restart triggered.",
+            tag_name, bin_bytes.len() as f64 / 1_048_576.0
+        ),
+        version: installed_version,
+    })
 }
 
 #[cfg(test)]
@@ -3042,15 +3083,15 @@ mod tests {
 
     #[test]
     fn test_format_relative_time_str() {
-        let age_now = format_relative_time_str(&chrono::Utc::now().to_rfc3339());
+        let age_now = format_relative_time_str(&jiff::Timestamp::now().to_string());
         assert_eq!(age_now, "just now");
 
-        let past = chrono::Utc::now() - chrono::Duration::hours(5);
-        let age_hours = format_relative_time_str(&past.to_rfc3339());
+        let past = jiff::Timestamp::new(jiff::Timestamp::now().as_second() - 5 * 3600, 0).unwrap();
+        let age_hours = format_relative_time_str(&past.to_string());
         assert_eq!(age_hours, "5h ago");
 
-        let past_days = chrono::Utc::now() - chrono::Duration::days(3);
-        let age_days = format_relative_time_str(&past_days.to_rfc3339());
+        let past_days = jiff::Timestamp::new(jiff::Timestamp::now().as_second() - 3 * 86400, 0).unwrap();
+        let age_days = format_relative_time_str(&past_days.to_string());
         assert_eq!(age_days, "3d ago");
 
         let invalid = format_relative_time_str("not_a_date");
@@ -3102,6 +3143,20 @@ mod tests {
         assert_eq!(binary.path(), "/amardns/download/v1.0.42/amardns");
         assert!(release_cdn_url("http://cdn.example.com", "/releases/latest").is_err());
         assert!(release_cdn_url("https://secret@cdn.example.com", "/releases/latest").is_err());
+    }
+
+    #[test]
+    fn arm64_selects_its_own_binary_and_checksum() {
+        let assets = serde_json::json!([
+            {"name": "amardns"},
+            {"name": "amardns-arm64"},
+            {"name": "amardns.sha256"},
+            {"name": "amardns-arm64.sha256"}
+        ]);
+        let assets = assets.as_array().unwrap();
+        assert_eq!(release_binary_name(assets, true), Some("amardns-arm64"));
+        assert_eq!(release_binary_name(assets, false), Some("amardns"));
+        assert_eq!(release_binary_name(&assets[..3], true), None);
     }
 
     #[test]

@@ -493,6 +493,26 @@ async fn test_e2e_all_protocols_suite() {
         );
 
         let admin_client = reqwest::Client::new();
+        let base_url = format!("http://127.0.0.1:{doh_port}");
+        let session = admin_client.post(format!("{base_url}/api/session"))
+            .bearer_auth("test-master-key").send().await.unwrap();
+        assert_eq!(session.status(), reqwest::StatusCode::NO_CONTENT);
+        let cookie = session.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly; Secure; SameSite=Strict"));
+        assert!(!cookie.contains("test-master-key"));
+        let cookie = cookie.split(';').next().unwrap();
+        let dashboard = admin_client.get(format!("{base_url}/dashboard"))
+            .header("cookie", cookie).send().await.unwrap().text().await.unwrap();
+        assert!(!dashboard.contains("test-master-key"));
+        for (csrf, status) in [(false, 401), (true, 200)] {
+            let mut request = admin_client.get(format!("{base_url}/api/system/update/runtime"))
+                .header("cookie", cookie);
+            if csrf {
+                request = request.header("x-amardns-session", "1");
+            }
+            assert_eq!(request.send().await.unwrap().status().as_u16(), status);
+        }
+
         let mode_url = format!("http://127.0.0.1:{doh_port}/api/settings/dns-mode");
         for (mode, status) in [
             ("private", reqwest::StatusCode::OK),

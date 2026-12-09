@@ -495,12 +495,12 @@ async fn cmd_update(args: &[&str]) -> (String, String) {
         "apply" => {
             let target_version = args.get(1).copied();
             match crate::server::api::system::perform_download_and_install(target_version).await {
-                Ok(msg) => (format!("{}\n", msg), "ok".into()),
+                Ok(installed) => (format!("{}\n", installed.message), "ok".into()),
                 Err(e) => (format!("Update failed: {}\n", e), "error".into()),
             }
         }
         "rollback" => match crate::server::api::system::perform_rollback().await {
-            Ok(msg) => (format!("{}\n", msg), "ok".into()),
+            Ok(restored) => (format!("{}\n", restored.message), "ok".into()),
             Err(e) => (format!("Rollback failed: {}\n", e), "error".into()),
         },
         _ => (
@@ -575,7 +575,7 @@ async fn cmd_software(args: &[&str]) -> (String, String) {
             }
         }
         "fallback" | "rollback" => match crate::server::api::system::perform_rollback().await {
-            Ok(msg) => (format!("{}\n", msg), "ok".into()),
+            Ok(restored) => (format!("{}\n", restored.message), "ok".into()),
             Err(e) => (format!("Fallback failed: {}\n", e), "error".into()),
         },
         "prune" | "clean" => match crate::server::api::system::prune_software_binaries() {
@@ -1752,9 +1752,9 @@ fn cmd_logs(state: &AppState, args: &[&str]) -> String {
     out.push_str(&format!("  {}\n", "─".repeat(90)));
 
     for log in matching {
-        let time_str = chrono::DateTime::from_timestamp(log.t as i64, 0)
-            .map(|dt| dt.format("%H:%M:%S").to_string())
-            .unwrap_or_else(|| "00:00:00".to_string());
+        let time_str = jiff::Timestamp::new(log.t as i64, 0)
+            .map(|dt| dt.strftime("%H:%M:%S").to_string())
+            .unwrap_or_else(|_| "00:00:00".to_string());
 
         out.push_str(&format!(
             "  {:<8} {:<15} {:<6} {:<6} {:<32} {:<7} {:<8} {}\n",

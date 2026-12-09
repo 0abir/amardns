@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,6 +17,7 @@ use crate::ui::gateway::GATEWAY_HTML;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/api/session", post(create_browser_session))
         .route("/favicon.ico", get(favicon_handler))
         .route("/dashboard", get(dashboard_handler))
         .route("/dashboard/", get(dashboard_handler))
@@ -369,6 +370,24 @@ pub async fn favicon_handler() -> Response {
     (StatusCode::NO_CONTENT, "").into_response()
 }
 
+async fn create_browser_session(State(state): State<Arc<AppState>>, mut headers: HeaderMap) -> Response {
+    let Some(credential) = crate::security::auth::extract_auth_candidate(None, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    headers.remove(header::COOKIE);
+    let (name, token, max_age) = match check_auth(&state, None, &headers, "/dashboard") {
+        AuthRole::Admin => (
+            "amardns_admin_session",
+            crate::security::auth::generate_admin_token(&state.config.dns_master_key, 900),
+            900,
+        ),
+        AuthRole::View => ("amardns_view_session", credential, 900),
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    let cookie = format!("{name}={token}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Strict");
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie), (header::CACHE_CONTROL, "no-store".into())]).into_response()
+}
+
 pub async fn dashboard_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let auth = check_auth(&state, None, &headers, "/");
     let is_json = headers
@@ -395,31 +414,15 @@ pub async fn dashboard_handler(State(state): State<Arc<AppState>>, headers: Head
     if auth.is_view_or_admin() {
         let fly_machine_id = std::env::var("FLY_MACHINE_ID").unwrap_or_default();
         let fly_region = std::env::var("FLY_REGION").unwrap_or_else(|_| "sin".to_string());
-        let active_key = if auth.is_admin() {
-            state.config.dns_master_key.clone()
-        } else {
-            crate::security::auth::extract_auth_candidate(None, &headers).unwrap_or_else(|| {
-                crate::security::auth::generate_hmac_token(
-                    &state.config.dns_token_secret,
-                    "/dashboard",
-                    3600,
-                )
-            })
-        };
-        let cookie = format!(
-            "amardns_token={}; Path=/; Max-Age=604800; SameSite=Lax",
-            active_key
-        );
         (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::SET_COOKIE, cookie.as_str()),
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
                 (header::PRAGMA, "no-cache"),
                 (header::EXPIRES, "0"),
             ],
-            render_dashboard(&active_key, &fly_machine_id, &fly_region),
+            render_dashboard(&fly_machine_id, &fly_region),
         )
             .into_response()
     } else {
@@ -472,20 +475,28 @@ pub async fn status_handler(
         if auth.is_view_or_admin() {
             let fly_machine_id = std::env::var("FLY_MACHINE_ID").unwrap_or_default();
             let fly_region = std::env::var("FLY_REGION").unwrap_or_else(|_| "sin".to_string());
-            let cookie = format!(
-                "amardns_token={}; Path=/; Max-Age=604800; SameSite=Lax",
-                key
-            );
+            if auth == AuthRole::View && crate::security::auth::is_token_well_formed(&key) {
+                let cookie = format!(
+                    "amardns_view_session={key}; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Strict"
+                );
+                return (
+                    StatusCode::SEE_OTHER,
+                    [
+                        (header::LOCATION, "/dashboard".to_string()),
+                        (header::SET_COOKIE, cookie),
+                        (header::CACHE_CONTROL, "no-store".into()),
+                    ],
+                ).into_response();
+            }
             return (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (header::SET_COOKIE, cookie.as_str()),
                     (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
                     (header::PRAGMA, "no-cache"),
                     (header::EXPIRES, "0"),
                 ],
-                render_dashboard(&key, &fly_machine_id, &fly_region),
+                render_dashboard(&fly_machine_id, &fly_region),
             )
                 .into_response();
         } else {

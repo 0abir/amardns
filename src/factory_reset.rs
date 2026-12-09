@@ -10,7 +10,8 @@ fn token_epoch_path(db_path: &str) -> PathBuf {
     format!("{db_path}.token_epoch").into()
 }
 
-pub(crate) fn cron_stamp_path(db_path: &str) -> String {
+#[doc(hidden)]
+pub fn cron_stamp_path(db_path: &str) -> String {
     format!("{db_path}.cron_stamp")
 }
 

@@ -21,7 +21,8 @@ pub enum CacheLookupResult {
 }
 
 pub struct DnsCache {
-    cache: Cache<String, Arc<CachedResponse>>,
+    cache: Cache<(String, bool), Arc<CachedResponse>>,
+    refreshing: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     neg_cache: Cache<String, (Instant, u32)>,
     neg_hits: AtomicU64,
     swr_hits: AtomicU64,
@@ -43,6 +44,17 @@ fn atomic_saturating_sub(atomic: &AtomicU64, sub: u64) {
     }
 }
 
+pub struct RefreshGuard {
+    key: String,
+    refreshing: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.refreshing.lock().remove(&self.key);
+    }
+}
+
 impl DnsCache {
     pub fn new(max_capacity: u64) -> Self {
         let compressed_bytes = Arc::new(AtomicU64::new(0));
@@ -53,6 +65,9 @@ impl DnsCache {
 
         let cache = Cache::builder()
             .max_capacity(max_capacity)
+            .weigher(|key: &(String, bool), entry: &Arc<CachedResponse>| {
+                (key.0.len() + entry.wire.capacity() + 128).div_ceil(512) as u32
+            })
             .time_to_idle(Duration::from_secs(3600))
             .eviction_listener(move |_key, entry: Arc<CachedResponse>, _cause| {
                 let stored_len = entry.wire.len() as u64;
@@ -64,6 +79,7 @@ impl DnsCache {
 
         Self {
             cache,
+            refreshing: Default::default(),
             neg_cache: Cache::builder()
                 .max_capacity(50_000) // 50k negative entries ≈ 8 MB
                 .time_to_idle(Duration::from_secs(300))
@@ -89,9 +105,17 @@ impl DnsCache {
         key
     }
 
+    pub fn begin_refresh(&self, qname: &str, qtype: u16) -> Option<RefreshGuard> {
+        let key = Self::make_key(qname, qtype);
+        self.refreshing.lock().insert(key.clone()).then(|| RefreshGuard {
+            key,
+            refreshing: Arc::clone(&self.refreshing),
+        })
+    }
+
     /// Checks TTL metadata without copying, decompressing, or serving the answer.
     pub async fn has_fresh_answer(&self, qname: &str, qtype: u16) -> bool {
-        self.cache.get(&Self::make_key(qname, qtype)).await.is_some_and(|entry| {
+        self.cache.get(&(Self::make_key(qname, qtype), false)).await.is_some_and(|entry| {
             entry.created_at.elapsed() < Duration::from_secs(u64::from(entry.original_ttl))
         })
     }
@@ -105,13 +129,20 @@ impl DnsCache {
         qtype: u16,
         client_tx_id: u16,
     ) -> CacheLookupResult {
-        let key = Self::make_key(qname, qtype);
+        self.get_variant(qname, qtype, client_tx_id, false).await
+    }
+
+    async fn get_variant(&self, qname: &str, qtype: u16, client_tx_id: u16, json: bool) -> CacheLookupResult {
+        let key = (Self::make_key(qname, qtype), json);
         if let Some(entry) = self.cache.get(&key).await {
             let elapsed_secs = entry.created_at.elapsed().as_secs() as u32;
             let mut out = if entry.is_compressed {
                 match zstd::bulk::decompress(&entry.wire, entry.uncompressed_len) {
                     Ok(decomp) => decomp,
-                    Err(_) => entry.wire.clone(),
+                    Err(_) => {
+                        self.cache.invalidate(&key).await;
+                        return CacheLookupResult::Miss;
+                    }
                 }
             } else {
                 entry.wire.clone()
@@ -145,6 +176,13 @@ impl DnsCache {
         }
     }
 
+    pub async fn get_json(&self, qname: &str, qtype: u16) -> Option<Vec<u8>> {
+        match self.get_variant(qname, qtype, 0, true).await {
+            CacheLookupResult::Fresh(wire) => Some(wire),
+            _ => None,
+        }
+    }
+
     pub async fn insert(&self, qname: &str, qtype: u16, raw_response: Vec<u8>, ttl: u32) {
         self.insert_with_grace(qname, qtype, raw_response, ttl, 300)
             .await;
@@ -171,6 +209,25 @@ impl DnsCache {
         grace_secs: u32,
         is_allowed: bool,
     ) {
+        self.insert_variant((qname, qtype, false), raw_response, ttl, grace_secs, is_allowed).await;
+    }
+
+    pub async fn insert_json(
+        &self, qname: &str, qtype: u16, raw_response: Vec<u8>,
+        ttl: u32, grace_secs: u32, is_allowed: bool,
+    ) {
+        self.insert_variant((qname, qtype, true), raw_response, ttl, grace_secs, is_allowed).await;
+    }
+
+    async fn insert_variant(
+        &self, (qname, qtype, json): (&str, u16, bool), raw_response: Vec<u8>,
+        ttl: u32, grace_secs: u32, is_allowed: bool,
+    ) {
+        if crate::dns::dnssec::validate_dnssec(&raw_response, None).status
+            == crate::dns::dnssec::DnssecStatus::Bogus
+        {
+            return;
+        }
         // RebindGuard: Never cache responses containing private/internal IPs unless exempt or allowed via bypasslist
         if !is_allowed
             && !crate::dns::parser::is_rebind_exempt_domain(qname)
@@ -179,8 +236,11 @@ impl DnsCache {
             return;
         }
 
-        let key = Self::make_key(qname, qtype);
-        let safe_ttl = ttl.clamp(10, 86400);
+        let key = (Self::make_key(qname, qtype), json);
+        if ttl == 0 {
+            return;
+        }
+        let safe_ttl = ttl.min(86400);
         let safe_grace = grace_secs.clamp(30, 3600);
         let uncompressed_len = raw_response.len();
 
@@ -399,7 +459,8 @@ impl DnsCache {
 
     pub async fn invalidate(&self, qname: &str, qtype: u16) {
         let key = Self::make_key(qname, qtype);
-        self.cache.invalidate(&key).await;
+        self.cache.invalidate(&(key.clone(), false)).await;
+        self.cache.invalidate(&(key, true)).await;
     }
 
     pub async fn clear(&self) {
@@ -513,7 +574,7 @@ mod tests {
         assert!(cache.has_fresh_answer("FRESH.example.", 1).await);
         assert!(!cache.has_fresh_answer("fresh.example", 28).await);
 
-        let key = DnsCache::make_key("stale.example", 1);
+        let key = (DnsCache::make_key("stale.example", 1), false);
         cache.cache.insert(key, Arc::new(CachedResponse {
             uncompressed_len: response.len(),
             wire: response,

@@ -17,7 +17,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DashboardLogLayer 
         let meta = event.metadata();
         let level = meta.level();
         let target = meta.target();
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+        let now = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ");
         let line = format!("{} {:5} {}: {}", now, level, target, visitor.message);
 
         let mut logs = MACHINE_LOGS.lock();

@@ -114,6 +114,32 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 // ── Blocklist Handlers ──────────────────────────────────────────────────────
 
+pub(super) fn persistence_error(error: std::io::Error) -> Response {
+    tracing::error!(%error, "Could not persist DNS policy change");
+    (StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"ok": false, "error": "Could not persist DNS policy change"}))).into_response()
+}
+
+fn pending_rules(
+    payload: &DomainReq,
+    sanitize: impl Fn(&str) -> Result<String, &'static str>,
+    already_exists: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in payload.domain.iter().chain(payload.domains.iter().flatten()) {
+        match sanitize(raw) {
+            Ok(clean) if already_exists(&clean) || !seen.insert(clean.clone()) => {
+                skipped.push(format!("{clean} already exists"));
+            }
+            Ok(clean) => added.push(clean),
+            Err(error) => skipped.push(format!("{}: {error}", raw.trim())),
+        }
+    }
+    (added, skipped)
+}
+
 pub async fn get_blocklist(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     handle_get_blocklist(&state, None, &headers).await
 }
@@ -195,52 +221,29 @@ pub async fn handle_add_blocklist(
         ).into_response();
     }
 
-    let mut added = 0;
-    let mut skipped = Vec::new();
-    let mut to_add = Vec::new();
-    if let Some(ref dom) = payload.domain {
-        to_add.push(dom.clone());
-    }
-    if let Some(ref doms) = payload.domains {
-        to_add.extend(doms.clone());
-    }
-
-    {
-        let mut guard = state.custom_blocklist.write();
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        for raw in to_add {
-            let clean = match crate::security::sanitizer::sanitize_domain(&raw) {
-                Ok(c) => c,
-                Err(err) => {
-                    skipped.push(format!("{}: {}", raw.trim(), err));
-                    continue;
-                }
-            };
-            if guard.contains_key(&clean) {
-                skipped.push(format!("{} already exists", clean));
-            } else {
-                state.wal.append_block(&clean);
-                guard.insert(
-                    clean.clone(),
-                    crate::state::BlockEntry {
-                        domain: clean,
-                        reason: payload
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "manual".to_string()),
-                        source: "manual".to_string(),
-                        tag: "MANUAL".to_string(),
-                        auto: false,
-                        created_at: now,
-                    },
-                );
-                added += 1;
-            }
+    let (added, skipped) = {
+        let mut rules = state.custom_blocklist.write();
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_domain, |domain| rules.contains_key(domain));
+        if !domains.is_empty()
+            && let Err(error) = state.wal.add_rules("B", domains.iter().map(String::as_str))
+        {
+            return persistence_error(error);
         }
-    }
+        let added = domains.len();
+        let created_at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        for domain in domains {
+            rules.insert(domain.clone(), crate::state::BlockEntry {
+                domain,
+                reason: payload.reason.clone().unwrap_or_else(|| "manual".to_string()),
+                source: "manual".to_string(),
+                tag: "MANUAL".to_string(),
+                auto: false,
+                created_at,
+            });
+        }
+        (added, skipped)
+    };
     state.flush_all_caches().await;
 
     broadcast_peer_sync(
@@ -310,8 +313,13 @@ pub async fn handle_delete_blocklist(
                 .into_response();
         }
     };
-    state.wal.append_unblock(&clean);
-    state.custom_blocklist.write().remove(&clean);
+    {
+        let mut rules = state.custom_blocklist.write();
+        if let Err(error) = state.wal.remove_rules("B", [clean.as_str()]) {
+            return persistence_error(error);
+        }
+        rules.remove(&clean);
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -356,8 +364,13 @@ pub async fn handle_clear_blocklist(
         ).into_response();
     }
 
-    state.custom_blocklist.write().clear();
-    state.wal.clear();
+    {
+        let mut rules = state.custom_blocklist.write();
+        if let Err(error) = state.wal.remove_rules("B", rules.keys().map(String::as_str)) {
+            return persistence_error(error);
+        }
+        rules.clear();
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -438,37 +451,19 @@ pub async fn handle_add_whitelist(
         ).into_response();
     }
 
-    let mut added = 0;
-    let mut skipped = Vec::new();
-    let mut to_add = Vec::new();
-    if let Some(ref dom) = payload.domain {
-        to_add.push(dom.clone());
-    }
-    if let Some(ref doms) = payload.domains {
-        to_add.extend(doms.clone());
-    }
-
-    let mut added_domains = Vec::new();
-    {
-        let mut guard = state.custom_whitelist.write();
-        for raw in to_add {
-            let clean = match crate::security::sanitizer::sanitize_domain(&raw) {
-                Ok(c) => c,
-                Err(err) => {
-                    skipped.push(format!("{}: {}", raw.trim(), err));
-                    continue;
-                }
-            };
-            if guard.contains(&clean) {
-                skipped.push(format!("{} already exists", clean));
-            } else {
-                state.wal.append_whitelist(&clean);
-                guard.insert(clean.clone());
-                added_domains.push(clean);
-                added += 1;
-            }
+    let (added_domains, skipped) = {
+        let mut rules = state.custom_whitelist.write();
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_domain, |domain| rules.contains(domain));
+        if !domains.is_empty()
+            && let Err(error) = state.wal.add_rules("W", domains.iter().map(String::as_str))
+        {
+            return persistence_error(error);
         }
-    }
+        rules.extend(domains.iter().cloned());
+        (domains, skipped)
+    };
+    let added = added_domains.len();
     state.flush_all_caches().await;
     for dom in &added_domains {
         state.cache.invalidate_negative(dom).await;
@@ -541,8 +536,13 @@ pub async fn handle_delete_whitelist(
                 .into_response();
         }
     };
-    state.wal.append_unwhitelist(&clean);
-    state.custom_whitelist.write().remove(&clean);
+    {
+        let mut rules = state.custom_whitelist.write();
+        if let Err(error) = state.wal.remove_rules("W", [clean.as_str()]) {
+            return persistence_error(error);
+        }
+        rules.remove(&clean);
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -587,7 +587,13 @@ pub async fn handle_clear_whitelist(
         ).into_response();
     }
 
-    state.custom_whitelist.write().clear();
+    {
+        let mut rules = state.custom_whitelist.write();
+        if let Err(error) = state.wal.remove_rules("W", rules.iter().map(String::as_str)) {
+            return persistence_error(error);
+        }
+        rules.clear();
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -668,37 +674,19 @@ pub async fn handle_add_bypasslist(
         ).into_response();
     }
 
-    let mut added = 0;
-    let mut skipped = Vec::new();
-    let mut to_add = Vec::new();
-    if let Some(ref dom) = payload.domain {
-        to_add.push(dom.clone());
-    }
-    if let Some(ref doms) = payload.domains {
-        to_add.extend(doms.clone());
-    }
-
-    let mut added_domains = Vec::new();
-    {
-        let mut guard = state.custom_bypasslist.write();
-        for raw in to_add {
-            let clean = match crate::security::sanitizer::sanitize_bypass_domain(&raw) {
-                Ok(c) => c,
-                Err(err) => {
-                    skipped.push(format!("{}: {}", raw.trim(), err));
-                    continue;
-                }
-            };
-            if guard.contains(&clean) {
-                skipped.push(format!("{} already exists", clean));
-            } else {
-                state.wal.append_bypass(&clean);
-                guard.insert(clean.clone());
-                added_domains.push(clean);
-                added += 1;
-            }
+    let (added_domains, skipped) = {
+        let mut rules = state.custom_bypasslist.write();
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_bypass_domain, |domain| rules.contains(domain));
+        if !domains.is_empty()
+            && let Err(error) = state.wal.add_rules("BP", domains.iter().map(String::as_str))
+        {
+            return persistence_error(error);
         }
-    }
+        rules.extend(domains.iter().cloned());
+        (domains, skipped)
+    };
+    let added = added_domains.len();
     state.flush_all_caches().await;
     for dom in &added_domains {
         state.cache.invalidate_negative(dom).await;
@@ -771,8 +759,13 @@ pub async fn handle_delete_bypasslist(
                 .into_response();
         }
     };
-    state.wal.append_unbypass(&clean);
-    state.custom_bypasslist.write().remove(&clean);
+    {
+        let mut rules = state.custom_bypasslist.write();
+        if let Err(error) = state.wal.remove_rules("BP", [clean.as_str()]) {
+            return persistence_error(error);
+        }
+        rules.remove(&clean);
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -817,7 +810,13 @@ pub async fn handle_clear_bypasslist(
         ).into_response();
     }
 
-    state.custom_bypasslist.write().clear();
+    {
+        let mut rules = state.custom_bypasslist.write();
+        if let Err(error) = state.wal.remove_rules("BP", rules.iter().map(String::as_str)) {
+            return persistence_error(error);
+        }
+        rules.clear();
+    }
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -873,7 +872,11 @@ pub async fn handle_add_auto_block(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            state.custom_blocklist.write().insert(
+            let mut rules = state.custom_blocklist.write();
+            if let Err(error) = state.wal.append_block(&clean) {
+                return persistence_error(error);
+            }
+            rules.insert(
                 clean.clone(),
                 crate::state::BlockEntry {
                     domain: clean.clone(),
@@ -887,7 +890,6 @@ pub async fn handle_add_auto_block(
                     created_at: now,
                 },
             );
-            state.wal.append_block(&clean);
             state.log_action("auto_block_added", &clean);
         }
     }
@@ -931,8 +933,11 @@ pub async fn handle_delete_auto_block(
 
     if let Some(ref raw) = payload.domain {
         if let Ok(clean) = crate::security::sanitizer::sanitize_domain(raw) {
-            state.custom_blocklist.write().remove(&clean);
-            state.wal.append_unblock(&clean);
+            let mut rules = state.custom_blocklist.write();
+            if let Err(error) = state.wal.remove_rules("B", [clean.as_str()]) {
+                return persistence_error(error);
+            }
+            rules.remove(&clean);
             state.log_action("auto_block_removed", &clean);
         }
     }

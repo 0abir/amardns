@@ -1007,12 +1007,13 @@ pub async fn process_dns_wire_packet_full(
         }
     }
 
-    // 3. Cache Lookup with RFC 8767 Stale-While-Revalidate (SWR)
-    match state
-        .cache
-        .get_with_swr(&q.name, q.qtype, parsed.tx_id)
-        .await
-    {
+    let can_share_cache = crate::dns::parser::can_share_recursive_cache(query_wire, &q, parsed.flags);
+    let cached = if can_share_cache {
+        state.cache.get_with_swr(&q.name, q.qtype, parsed.tx_id).await
+    } else {
+        crate::dns::cache::CacheLookupResult::Miss
+    };
+    match cached {
         crate::dns::cache::CacheLookupResult::Fresh(cached_wire) => {
             // RebindGuard: Intercept cached responses containing private IPs
             if state.blocking_enabled.load(Ordering::Relaxed)
@@ -1129,53 +1130,66 @@ pub async fn process_dns_wire_packet_full(
                 is_ad,
             );
 
-            let state_bg = state.clone();
-            let q_name = q.name.clone();
-            let q_type = q.qtype;
-            let wire_clone = query_wire.to_vec();
-            tokio::spawn(async move {
-                if let Some((upstream_resp, _)) = state_bg.upstreams.resolve(&wire_clone).await {
-                    let is_bypassed_bg = state_bg.is_bypassed(&q_name);
-                    if state_bg.blocking_enabled.load(Ordering::Relaxed)
-                        && !is_bypassed_bg
-                        && !crate::dns::parser::is_rebind_exempt_domain(&q_name)
-                    {
-                        if let Some(rebind_ip) =
-                            crate::dns::parser::extract_rebind_ip(&upstream_resp)
+            if let Ok(permit) = state.prefetch_semaphore.clone().try_acquire_owned()
+                && let Some(refresh) = state.cache.begin_refresh(&q.name, q.qtype)
+            {
+                let state_bg = state.clone();
+                let q_name = q.name.clone();
+                let q_type = q.qtype;
+                let wire_clone = query_wire.to_vec();
+                tokio::spawn(async move {
+                    let (_permit, _refresh) = (permit, refresh);
+                    if let Some((upstream_resp, _)) = state_bg.upstreams.resolve(&wire_clone).await {
+                        if crate::dns::dnssec::validate_dnssec(&upstream_resp, None).status == DnssecStatus::Bogus
+                            || !parse_dns_query_opts(&upstream_resp, state_bg.config.rfc1035_8bit_labels)
+                                .and_then(|response| response.question)
+                                .is_some_and(|question| question.name.eq_ignore_ascii_case(&q_name)
+                                    && question.qtype == q_type && question.qclass == 1)
                         {
-                            state_bg
-                                .metrics
-                                .rebind_blocks
-                                .fetch_add(1, Ordering::Relaxed);
-                            state_bg.log_anomaly(
-                                "dns_rebind_swr_poison",
-                                &format!(
-                                    "Blocked SWR revalidation private IP poisoning: {} -> {}",
-                                    q_name, rebind_ip
-                                ),
-                            );
-                            state_bg.cache.insert_negative(&q_name, q_type, 120).await;
                             return;
                         }
-                    }
+                        let is_bypassed_bg = state_bg.is_bypassed(&q_name);
+                        if state_bg.blocking_enabled.load(Ordering::Relaxed)
+                            && !is_bypassed_bg
+                            && !crate::dns::parser::is_rebind_exempt_domain(&q_name)
+                        {
+                            if let Some(rebind_ip) =
+                                crate::dns::parser::extract_rebind_ip(&upstream_resp)
+                            {
+                                state_bg
+                                    .metrics
+                                    .rebind_blocks
+                                    .fetch_add(1, Ordering::Relaxed);
+                                state_bg.log_anomaly(
+                                    "dns_rebind_swr_poison",
+                                    &format!(
+                                        "Blocked SWR revalidation private IP poisoning: {} -> {}",
+                                        q_name, rebind_ip
+                                    ),
+                                );
+                                state_bg.cache.insert_negative(&q_name, q_type, 120).await;
+                                return;
+                            }
+                        }
 
-                    let (smart_ttl, smart_grace) = if let Some(raw_ttl) =
-                        crate::dns::parser::extract_answer_ttl(&upstream_resp)
-                    {
-                        state_bg.ttl_learner.observe(&q_name, raw_ttl);
-                        let (sttl, sgrace) =
-                            state_bg.ttl_learner.smart_ttl_and_grace(&q_name, raw_ttl);
-                        // RFC 1035 / 2181: Bound fresh cache TTL by upstream authoritative declaration
-                        (raw_ttl.min(sttl), sgrace)
-                    } else {
-                        (300, 300)
-                    };
-                    state_bg
-                        .cache
-                        .insert_with_grace_allowed(&q_name, q_type, upstream_resp, smart_ttl, smart_grace, is_bypassed_bg)
-                        .await;
-                }
-            });
+                        let (smart_ttl, smart_grace) = if let Some(raw_ttl) =
+                            crate::dns::parser::extract_answer_ttl(&upstream_resp)
+                        {
+                            state_bg.ttl_learner.observe(&q_name, raw_ttl);
+                            let (sttl, sgrace) =
+                                state_bg.ttl_learner.smart_ttl_and_grace(&q_name, raw_ttl);
+                            // RFC 1035 / 2181: Bound fresh cache TTL by upstream authoritative declaration
+                            (raw_ttl.min(sttl), sgrace)
+                        } else {
+                            return
+                        };
+                        state_bg
+                            .cache
+                            .insert_with_grace_allowed(&q_name, q_type, upstream_resp, smart_ttl, smart_grace, is_bypassed_bg)
+                            .await;
+                    }
+                });
+            }
 
             state.metrics.record_latency(query_start.elapsed());
             let mut cached_wire = cached_wire;
@@ -1476,17 +1490,21 @@ pub async fn process_dns_wire_packet_full(
                 .await;
         }
 
-        state
-            .cache
-            .insert_with_grace_allowed(
-                &q.name,
-                q.qtype,
-                upstream_resp.clone(),
-                smart_ttl,
-                smart_grace,
-                is_bypassed,
-            )
-            .await;
+        if can_share_cache && rcode == 0 && dnssec_res.status != DnssecStatus::Bogus
+            && crate::dns::parser::extract_answer_ttl(&upstream_resp).is_some()
+        {
+            state
+                .cache
+                .insert_with_grace_allowed(
+                    &q.name,
+                    q.qtype,
+                    upstream_resp.clone(),
+                    smart_ttl,
+                    smart_grace,
+                    is_bypassed,
+                )
+                .await;
+        }
         state
             .wal
             .append_query(&q.name, q.qtype, log_id, rcode, lat, "RESOLVED");
@@ -1709,7 +1727,7 @@ pub async fn doh_json_handler(
         });
         return Json(resp).into_response();
     }
-    if let Some(cached_wire) = state.cache.get(&clean_domain, qtype, 0x1234).await {
+    if let Some(cached_wire) = state.cache.get_json(&clean_domain, qtype).await {
         if state.blocking_enabled.load(Ordering::Relaxed)
             && !is_json_bypassed
             && !crate::dns::parser::is_rebind_exempt_domain(&clean_domain)
@@ -1874,7 +1892,14 @@ pub async fn doh_json_handler(
         let dnssec_res = validate_dnssec(&resp_bytes, None);
         state.metrics.record_dnssec(&dnssec_res);
 
-        if rcode == 0 && !resp_bytes.is_empty() {
+        if dnssec_res.status == DnssecStatus::Bogus && !is_cd {
+            return Json(serde_json::json!({
+                "Status": 2, "RD": true, "RA": true, "AD": false, "CD": false,
+                "Comment": "DNSSEC validation failed"
+            })).into_response();
+        }
+
+        if rcode == 0 && dnssec_res.status != DnssecStatus::Bogus && crate::dns::parser::extract_answer_ttl(&resp_bytes).is_some() {
             let (ttl, grace) =
                 if let Some(raw_ttl) = crate::dns::parser::extract_answer_ttl(&resp_bytes) {
                     state.ttl_learner.observe(&clean_domain, raw_ttl);
@@ -1888,7 +1913,7 @@ pub async fn doh_json_handler(
                 };
             state
                 .cache
-                .insert_with_grace_allowed(&clean_domain, qtype, resp_bytes.clone(), ttl, grace, is_json_bypassed)
+                .insert_json(&clean_domain, qtype, resp_bytes.clone(), ttl, grace, is_json_bypassed)
                 .await;
         }
 

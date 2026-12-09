@@ -874,13 +874,13 @@ fn ede_append_new_opt(wire: &mut Vec<u8>, ede_option: &[u8]) {
 }
 
 /// Returns true if the DNS packet contains an RFC 6891 EDNS0 OPT RR (TYPE 41) in the Additional section.
-pub fn has_edns(wire: &[u8]) -> bool {
+fn edns_opt_offset(wire: &[u8]) -> Option<usize> {
     if wire.len() < 12 {
-        return false;
+        return None;
     }
     let arcount = u16::from_be_bytes([wire[10], wire[11]]) as usize;
     if arcount == 0 {
-        return false;
+        return None;
     }
     let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
     let ancount = u16::from_be_bytes([wire[6], wire[7]]) as usize;
@@ -888,27 +888,21 @@ pub fn has_edns(wire: &[u8]) -> bool {
 
     let mut pos = 12;
     for _ in 0..qdcount {
-        pos = match skip_dns_name(wire, pos) {
-            Some(p) => p + 4,
-            None => return false,
-        };
+        pos = skip_dns_name(wire, pos)? + 4;
         if pos > wire.len() {
-            return false;
+            return None;
         }
     }
 
     for _ in 0..(ancount + nscount) {
-        let name_end = match skip_dns_name(wire, pos) {
-            Some(p) => p,
-            None => return false,
-        };
+        let name_end = skip_dns_name(wire, pos)?;
         if name_end + 10 > wire.len() {
-            return false;
+            return None;
         }
         let rdlen = u16::from_be_bytes([wire[name_end + 8], wire[name_end + 9]]) as usize;
         pos = name_end + 10 + rdlen;
         if pos > wire.len() {
-            return false;
+            return None;
         }
     }
 
@@ -916,24 +910,42 @@ pub fn has_edns(wire: &[u8]) -> bool {
         if pos >= wire.len() {
             break;
         }
-        let name_end = match skip_dns_name(wire, pos) {
-            Some(p) => p,
-            None => return false,
-        };
+        let name_end = skip_dns_name(wire, pos)?;
         if name_end + 10 > wire.len() {
-            return false;
+            return None;
         }
         let rtype = u16::from_be_bytes([wire[name_end], wire[name_end + 1]]);
         if rtype == 41 {
-            return true;
+            return Some(name_end);
         }
         let rdlen = u16::from_be_bytes([wire[name_end + 8], wire[name_end + 9]]) as usize;
         pos = name_end + 10 + rdlen;
         if pos > wire.len() {
-            return false;
+            return None;
         }
     }
-    false
+    None
+}
+
+pub fn has_edns(wire: &[u8]) -> bool {
+    edns_opt_offset(wire).is_some()
+}
+
+/// Returns whether a request can share ordinary IN recursive cache entries.
+pub fn can_share_recursive_cache(wire: &[u8], question: &DnsQuestion, flags: u16) -> bool {
+    if wire.len() < 12 || question.qclass != 1 || flags & 0x0110 != 0x0100
+        || wire[4..6] != [0, 1]
+    {
+        return false;
+    }
+    match wire[10..12] {
+        [0, 0] => true,
+        [0, 1] => edns_opt_offset(wire).is_some_and(|offset| {
+            wire[offset + 5] == 0 && wire[offset + 6] & 0x80 == 0
+                && wire[offset + 8..offset + 10] == [0, 0]
+        }),
+        _ => false,
+    }
 }
 
 /// Appends Extended DNS Error (RFC 8914) to response wire ONLY if the client query included an EDNS0 OPT RR (RFC 6891 §6.1.1).
@@ -2503,6 +2515,23 @@ mod extra_tests {
         let (name, next_pos) = parsed.unwrap();
         assert_eq!(name, "api.example.com");
         assert_eq!(next_pos, api_pos + 1 + 3 + 2);
+    }
+
+    #[test]
+    fn checker_disabled_and_dnssec_ok_requests_bypass_ordinary_cache() {
+        let regular = build_query_wire("example.com", 1);
+        let can_share = |wire: &[u8]| {
+            let request = parse_dns_query(wire).unwrap();
+            can_share_recursive_cache(wire, &request.question.unwrap(), request.flags)
+        };
+        assert!(can_share(&regular));
+        assert!(!can_share(&ensure_edns0_do_bit(&regular)));
+        let mut checking_disabled = regular.clone();
+        checking_disabled[3] |= 0x10;
+        assert!(!can_share(&checking_disabled));
+        let mut chaos = regular;
+        *chaos.last_mut().unwrap() = 3;
+        assert!(!can_share(&chaos));
     }
 
     #[test]

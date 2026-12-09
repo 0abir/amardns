@@ -451,13 +451,17 @@ h1 {
         } catch(_) {}
       }
       val = val.replace(/^\/+/, '');
-      try {
-        sessionStorage.setItem('amardns_token', val);
-        sessionStorage.setItem('amardns_key', val);
-        document.cookie = 'amardns_token=' + encodeURIComponent(val) + '; path=/; max-age=604800; SameSite=Lax';
-        document.cookie = 'amardns_key=' + encodeURIComponent(val) + '; path=/; max-age=604800; SameSite=Lax';
-      } catch(_) {}
-      window.location.href = '/' + encodeURIComponent(val);
+      fetch('/api/session', {
+        method: 'POST',
+        headers: {authorization: 'Bearer ' + val},
+        cache: 'no-store'
+      }).then(function(response) {
+        if (!response.ok) throw new Error('Authentication failed');
+        input.value = '';
+        window.location.replace('/dashboard');
+      }).catch(function() {
+        if (errMsg) errMsg.style.display = 'block';
+      });
     });
   }
 })();

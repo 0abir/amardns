@@ -870,8 +870,8 @@ pub fn parse_iana_root_anchors_xml(xml: &str, now_epoch: Option<u64>) -> Vec<Dyn
             if let Some(end_quote) = rem.find('"') {
                 let u_str = &rem[..end_quote];
                 valid_until_str = Some(u_str.to_string());
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(u_str) {
-                    if (now as i64) > dt.timestamp() {
+                if let Ok(dt) = u_str.parse::<jiff::Timestamp>() {
+                    if (now as i64) > dt.as_second() {
                         is_expired = true;
                     }
                 }

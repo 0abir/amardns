@@ -4,6 +4,24 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      patch_revision:
+        description: 'Optional positive patch revision, keeping the same application version'
+        required: false
+        type: string
+      patch_stage:
+        description: 'Stage of a same-version patch release'
+        required: false
+        type: choice
+        default: alpha
+        options:
+          - alpha
+          - beta
+          - ultimate
+
+concurrency:
+  group: amardns-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -21,16 +39,20 @@ jobs:
       version: ${{ steps.versioning.outputs.version }}
       prev_tag: ${{ steps.versioning.outputs.prev_tag }}
       git_ref: ${{ steps.versioning.outputs.git_ref }}
+      publish: ${{ steps.versioning.outputs.publish }}
+      patch: ${{ steps.versioning.outputs.patch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Determine & Bump Release Version
+      - name: Determine Release Version
         id: versioning
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PATCH_REVISION: ${{ inputs.patch_revision }}
+          PATCH_STAGE: ${{ inputs.patch_stage }}
         run: |
           LATEST_RELEASE_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || git tag -l "v[0-9]*" --sort=-v:refname | head -n1 || echo "")
           echo "Latest GitHub Release: '$LATEST_RELEASE_TAG'"
@@ -38,28 +60,40 @@ jobs:
           CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
           echo "Cargo.toml declared version: '$CARGO_VERSION'"
 
-          TARGET_VERSION="$CARGO_VERSION"
-
-          # If the version in Cargo.toml has already been released on GitHub, auto-increment patch
-          if [ -n "$CARGO_VERSION" ] && gh release view "v$CARGO_VERSION" >/dev/null 2>&1; then
-            echo "Release v$CARGO_VERSION already exists on GitHub! Auto-incrementing patch version..."
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$CARGO_VERSION"
-            NEW_PATCH=$((PATCH + 1))
-            TARGET_VERSION="${MAJOR}.${MINOR}.${NEW_PATCH}"
-            echo "Auto-computed next patch version: $TARGET_VERSION"
-
-            sed -i "s/^version = \".*\"/version = \"$TARGET_VERSION\"/" Cargo.toml
-            if [ -f Cargo.lock ]; then
-              sed -i "0,/^name = \"amardns\"/{n;s/^version = \".*\"/version = \"$TARGET_VERSION\"/}" Cargo.lock
+          TARGET_TAG="v$CARGO_VERSION"
+          PATCH=false
+          if [[ -n "$PATCH_REVISION" ]]; then
+            if [[ ! "$PATCH_REVISION" =~ ^[1-9][0-9]{0,7}$ ]]; then
+              echo "::error::Patch revision must be a positive integer of at most eight digits."
+              exit 1
             fi
-
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git commit -am "chore(release): bump version to v${TARGET_VERSION} [skip ci]" || true
-            git push origin main || true
+            PATCH_BASE="$TARGET_TAG-patch.$PATCH_REVISION"
+            case "$PATCH_STAGE" in
+              alpha) previous_stage="" ;;
+              beta) previous_stage=alpha ;;
+              ultimate) previous_stage=beta ;;
+              *) echo "::error::Unknown patch stage"; exit 1 ;;
+            esac
+            if [[ -n "$previous_stage" ]] &&
+               [[ "$(git rev-parse --verify "refs/tags/$PATCH_BASE-$previous_stage^{commit}" 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
+              echo "::error::Publish $PATCH_BASE-$previous_stage from this commit before promotion."
+              exit 1
+            fi
+            TARGET_TAG="$PATCH_BASE-$PATCH_STAGE"
+            PATCH=true
           fi
 
-          TARGET_TAG="v$TARGET_VERSION"
+          PUBLISH=true
+          if git show-ref --verify --quiet "refs/tags/$TARGET_TAG"; then
+            if [[ "$PATCH" == true ]]; then
+              echo "::error::Patch tag $TARGET_TAG already exists."
+              exit 1
+            fi
+            PUBLISH=false
+          fi
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "patch=$PATCH" >> "$GITHUB_OUTPUT"
+
           echo "version=$TARGET_TAG" >> "$GITHUB_OUTPUT"
           echo "prev_tag=$LATEST_RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "git_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -109,6 +143,7 @@ jobs:
   build-native:
     name: Build Native ${{ matrix.arch }} (${{ matrix.platform }})
     needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -137,12 +172,16 @@ jobs:
           components: clippy
 
       - name: Native Quality Gate — Test suite (${{ matrix.arch }})
-        run: cargo test --all-targets --all-features
+        run: |
+          cargo test --locked --all-targets --all-features
+          if [[ "${{ needs.prepare.outputs.patch }}" == true ]]; then
+            cargo test --locked --all-targets --all-features -- --test-threads=1
+          fi
         env:
           CARGO_TERM_COLOR: always
 
       - name: Native Quality Gate — Clippy check (${{ matrix.arch }})
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
         env:
           CARGO_TERM_COLOR: always
 
@@ -165,7 +204,6 @@ jobs:
           load: true
           tags: |
             ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
-            ghcr.io/${{ github.repository }}:latest-${{ matrix.arch }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
@@ -185,7 +223,11 @@ jobs:
           printf '%s\n' "$verification" | grep -q '^AMARDNS_OK:'
 
           docker push "$IMAGE_TAG"
-          docker push "ghcr.io/${{ github.repository }}:latest-${{ matrix.arch }}"
+          if [[ "${{ needs.prepare.outputs.patch }}" == false ]]; then
+            LATEST_TAG="ghcr.io/${{ github.repository }}:latest-${{ matrix.arch }}"
+            docker tag "$IMAGE_TAG" "$LATEST_TAG"
+            docker push "$LATEST_TAG"
+          fi
 
           # Package and generate SHA-256 checksums
           cd artifacts
@@ -272,14 +314,15 @@ jobs:
       - name: Create & push multi-arch Docker manifest
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
-          echo "Merging native images into multi-arch manifest for $VERSION & latest..."
-          docker buildx imagetools create \
-            -t "ghcr.io/${{ github.repository }}:latest" \
-            -t "ghcr.io/${{ github.repository }}:${VERSION}" \
+          TAGS=(-t "ghcr.io/${{ github.repository }}:${VERSION}")
+          if [[ "${{ needs.prepare.outputs.patch }}" == false ]]; then
+            TAGS+=(-t "ghcr.io/${{ github.repository }}:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" \
             "ghcr.io/${{ github.repository }}:${VERSION}-amd64" \
             "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
 
-      - name: Publish or Update GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -309,34 +352,12 @@ jobs:
             NOTES_ARGS=(--notes "Production Release $VERSION")
           fi
 
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "Release $VERSION already exists. Uploading assets and updating notes..."
-            gh release upload "$VERSION" "${RELEASE_ASSETS[@]}" --clobber
-            gh release edit "$VERSION" --title "AmarDNS $VERSION" "${NOTES_ARGS[@]}" --latest
-          else
-            echo "Creating release $VERSION..."
-            gh release create "$VERSION" "${RELEASE_ASSETS[@]}" \
-              --target "${{ needs.prepare.outputs.git_ref }}" \
-              --title "AmarDNS $VERSION" \
-              "${NOTES_ARGS[@]}" \
-              --latest
+          RELEASE_FLAGS=(--latest)
+          if [[ "${{ needs.prepare.outputs.patch }}" == true ]]; then
+            RELEASE_FLAGS=(--prerelease --latest=false)
           fi
-
-      - name: Prune old container package versions (keep latest only)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PACKAGE_NAME="amardns"
-          echo "Querying package versions for $PACKAGE_NAME..."
-          VERSIONS=$(gh api --paginate "/user/packages/container/${PACKAGE_NAME}/versions" 2>/dev/null || gh api --paginate "/users/${{ github.repository_owner }}/packages/container/${PACKAGE_NAME}/versions" 2>/dev/null || echo "[]")
-          echo "$VERSIONS" | jq -c '.[]' 2>/dev/null | while read -r item; do
-            ID=$(echo "$item" | jq -r '.id')
-            TAGS=$(echo "$item" | jq -r '.metadata.container.tags // [] | join(",")')
-            echo "Found version ID $ID with tags: [$TAGS]"
-            if [[ "$TAGS" != *"latest"* ]]; then
-              echo "Pruning older package version $ID..."
-              gh api --method DELETE "/user/packages/container/${PACKAGE_NAME}/versions/$ID" || true
-            else
-              echo "Preserving latest package version $ID."
-            fi
-          done || true
+          gh release create "$VERSION" "${RELEASE_ASSETS[@]}" \
+            --target "${{ needs.prepare.outputs.git_ref }}" \
+            --title "AmarDNS $VERSION" \
+            "${NOTES_ARGS[@]}" \
+            "${RELEASE_FLAGS[@]}"
