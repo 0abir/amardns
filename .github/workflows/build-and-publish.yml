@@ -41,6 +41,7 @@ jobs:
       git_ref: ${{ steps.versioning.outputs.git_ref }}
       publish: ${{ steps.versioning.outputs.publish }}
       patch: ${{ steps.versioning.outputs.patch }}
+      promote_from: ${{ steps.versioning.outputs.promote_from }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -62,6 +63,7 @@ jobs:
 
           TARGET_TAG="v$CARGO_VERSION"
           PATCH=false
+          PROMOTE_FROM=""
           if [[ -n "$PATCH_REVISION" ]]; then
             if [[ ! "$PATCH_REVISION" =~ ^[1-9][0-9]{0,7}$ ]]; then
               echo "::error::Patch revision must be a positive integer of at most eight digits."
@@ -74,10 +76,12 @@ jobs:
               ultimate) previous_stage=beta ;;
               *) echo "::error::Unknown patch stage"; exit 1 ;;
             esac
-            if [[ -n "$previous_stage" ]] &&
-               [[ "$(git rev-parse --verify "refs/tags/$PATCH_BASE-$previous_stage^{commit}" 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
-              echo "::error::Publish $PATCH_BASE-$previous_stage from this commit before promotion."
-              exit 1
+            if [[ -n "$previous_stage" ]]; then
+              PROMOTE_FROM="$PATCH_BASE-$previous_stage"
+              if [[ "$(git rev-parse --verify "refs/tags/$PROMOTE_FROM^{commit}" 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
+                echo "::error::Publish $PROMOTE_FROM from this commit before promotion."
+                exit 1
+              fi
             fi
             TARGET_TAG="$PATCH_BASE-$PATCH_STAGE"
             PATCH=true
@@ -93,6 +97,7 @@ jobs:
           fi
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           echo "patch=$PATCH" >> "$GITHUB_OUTPUT"
+          echo "promote_from=$PROMOTE_FROM" >> "$GITHUB_OUTPUT"
 
           echo "version=$TARGET_TAG" >> "$GITHUB_OUTPUT"
           echo "prev_tag=$LATEST_RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -186,9 +191,11 @@ jobs:
           CARGO_TERM_COLOR: always
 
       - name: Set up Docker Buildx
+        if: needs.prepare.outputs.promote_from == ''
         uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
+        if: needs.prepare.outputs.promote_from == ''
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -196,6 +203,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build native Docker image locally
+        if: needs.prepare.outputs.promote_from == ''
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -210,6 +218,7 @@ jobs:
           sbom: false
 
       - name: Extract & verify static binary natively
+        if: needs.prepare.outputs.promote_from == ''
         run: |
           IMAGE_TAG="ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}"
           CID=$(docker create "$IMAGE_TAG")
@@ -237,6 +246,7 @@ jobs:
           cd ..
 
       - name: Upload native artifacts (${{ matrix.arch }})
+        if: needs.prepare.outputs.promote_from == ''
         uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ matrix.arch }}
@@ -270,23 +280,33 @@ jobs:
           path: .
 
       - name: Download amd64 artifacts
+        if: needs.prepare.outputs.promote_from == ''
         uses: actions/download-artifact@v8
         with:
           name: artifacts-amd64
           path: ./release-assets
 
       - name: Download arm64 artifacts
+        if: needs.prepare.outputs.promote_from == ''
         uses: actions/download-artifact@v8
         with:
           name: artifacts-arm64
           path: ./release-assets
 
+      - name: Download previously tested assets for promotion
+        if: needs.prepare.outputs.promote_from != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.promote_from }}
+        run: gh release download "$PREVIOUS_TAG" --dir release-assets --pattern 'amardns*'
+
       - name: Sign and verify standalone binaries
         shell: bash
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.AMARDNS_RELEASE_SIGNING_KEY }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.promote_from }}
         run: |
-          if [[ -z "$RELEASE_SIGNING_KEY" ]]; then
+          if [[ -z "$PREVIOUS_TAG" && -z "$RELEASE_SIGNING_KEY" ]]; then
             echo "::error::Set AMARDNS_RELEASE_SIGNING_KEY to the PEM private key matching the updater public key."
             exit 1
           fi
@@ -294,7 +314,9 @@ jobs:
           signing_dir=$(mktemp -d)
           trap 'rm -rf "$signing_dir"' EXIT
           umask 077
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$signing_dir/key.pem"
+          if [[ -z "$PREVIOUS_TAG" ]]; then
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$signing_dir/key.pem"
+          fi
           unset RELEASE_SIGNING_KEY
 
           public_key=$(awk -F '"' '/AMARDNS_RELEASE_ED25519_PUBKEY_HEX/ { getline; print $2; exit }' src/server/api/system.rs)
@@ -305,8 +327,10 @@ jobs:
             (cd release-assets && sha256sum --check --strict "$binary.sha256")
             asset="./release-assets/$binary"
             sha256sum "$asset" | cut -d ' ' -f 1 | tr -d '\n' > "$signing_dir/digest"
-            openssl pkeyutl -sign -rawin -inkey "$signing_dir/key.pem" \
-              -in "$signing_dir/digest" -out "$asset.sig"
+            if [[ -z "$PREVIOUS_TAG" ]]; then
+              openssl pkeyutl -sign -rawin -inkey "$signing_dir/key.pem" \
+                -in "$signing_dir/digest" -out "$asset.sig"
+            fi
             openssl pkeyutl -verify -rawin -pubin -keyform DER \
               -inkey "$signing_dir/public.der" -in "$signing_dir/digest" -sigfile "$asset.sig"
           done
@@ -318,9 +342,14 @@ jobs:
           if [[ "${{ needs.prepare.outputs.patch }}" == false ]]; then
             TAGS+=(-t "ghcr.io/${{ github.repository }}:latest")
           fi
-          docker buildx imagetools create "${TAGS[@]}" \
-            "ghcr.io/${{ github.repository }}:${VERSION}-amd64" \
-            "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
+          PREVIOUS_TAG="${{ needs.prepare.outputs.promote_from }}"
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            docker buildx imagetools create "${TAGS[@]}" "ghcr.io/${{ github.repository }}:$PREVIOUS_TAG"
+          else
+            docker buildx imagetools create "${TAGS[@]}" \
+              "ghcr.io/${{ github.repository }}:${VERSION}-amd64" \
+              "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
+          fi
 
       - name: Publish GitHub Release
         env:

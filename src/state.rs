@@ -1495,8 +1495,21 @@ impl AppState {
             crate::http_client::bounded_text(response, limit).await
         }
 
-        let (b_opt, w_opt, tb_opt, tw_opt) = tokio::join!(
-            fetch_feed_text(&client, block_url_raw, 24 * 1024 * 1024),
+        async fn fetch_block_feed(client: &reqwest::Client, url: String) -> Result<(BloomFilter, usize), String> {
+            let response = client.get(url).send().await.map_err(|error| error.to_string())?;
+            let mut filter = BloomFilter::for_threat_feed();
+            let mut count = 0;
+            crate::http_client::for_each_feed_line(response, 64 * 1024 * 1024, |line| {
+                if let Some(domain) = normalize_blocklist_line(line) {
+                    filter.insert(&domain);
+                    count += 1;
+                }
+            }).await?;
+            Ok((filter, count))
+        }
+
+        let (block_feed, w_opt, tb_opt, tw_opt) = tokio::join!(
+            fetch_block_feed(&client, block_url_raw),
             fetch_feed_text(&client, white_url_raw, 4 * 1024 * 1024),
             fetch_feed_text(&client, tb_url_raw, 4096),
             fetch_feed_text(&client, tw_url_raw, 4096),
@@ -1518,16 +1531,13 @@ impl AppState {
             }
         }
 
-        let mut block_count = 0;
-        let mut new_threat_bloom = BloomFilter::for_threat_feed();
-        if let Some(text) = b_opt {
-            for line in text.lines() {
-                if let Some(clean) = normalize_blocklist_line(line) {
-                    new_threat_bloom.insert(&clean);
-                    block_count += 1;
-                }
+        let (block_filter, block_count) = match block_feed {
+            Ok((filter, count)) => (Some(filter), count),
+            Err(error) => {
+                tracing::warn!(%error, "Could not refresh the threat blocklist");
+                (None, 0)
             }
-        }
+        };
 
         let mut white_count = 0;
         let mut crossmatched_overlap = 0;
@@ -1552,7 +1562,7 @@ impl AppState {
                 };
                 let clean = d.trim_end_matches('.').to_string();
                 if !clean.is_empty() && clean.contains('.') {
-                    if new_threat_bloom.contains(&clean) {
+                    if block_filter.as_ref().is_some_and(|filter| filter.contains(&clean)) {
                         crossmatched_overlap += 1;
                     }
                     if is_wild {
@@ -1575,8 +1585,8 @@ impl AppState {
         }
 
         // Atomically swap in new Bloom filters and hash sets only for successfully downloaded feeds
-        if block_count > 0 {
-            *self.threat_bloom.write() = new_threat_bloom;
+        if block_count > 0 && let Some(filter) = block_filter {
+            *self.threat_bloom.write() = filter;
             tracing::info!(
                 "[threat-feed] Double-buffered hot-swap complete: {} domains loaded (0 downtime).",
                 block_count
