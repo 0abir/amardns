@@ -4268,6 +4268,7 @@ function _fwHidePanelAfterSuccess() {
 
 var _selectedVersionForUpdate = null;
 var _allReleasesCache = [];
+var _latestReleaseTag = null;
 var _vpFilterMode = 'all';
 
 function _resetSelectedVersion() {
@@ -4312,7 +4313,13 @@ function loadRemoteReleases() {
     listEl.innerHTML = '<div style="padding:30px 10px;text-align:center;color:var(--mut);font-family:var(--fm);font-size:11px">Querying GitHub Releases repository…</div>';
   }
 
-  api('/api/system/update/releases').then(function(d) {
+  Promise.all([
+    api('/api/system/update/releases'),
+    api('/api/system/update/check').catch(function() { return null; })
+  ]).then(function(results) {
+    var d = results[0];
+    var latest = results[1];
+    _latestReleaseTag = latest && latest.ok ? latest.latest_version : null;
     if (d && d.ok && Array.isArray(d.releases)) {
       _allReleasesCache = d.releases;
       renderReleaseList();
@@ -4371,7 +4378,7 @@ function renderReleaseList() {
   }
 
   listEl.innerHTML = '';
-  filtered.forEach(function(r, idx) {
+  filtered.forEach(function(r) {
     var row = document.createElement('div');
     row.style.background = 'rgba(6,12,24,0.7)';
     row.style.border = '1px solid ' + (r.is_current ? 'rgba(0,255,200,0.35)' : 'var(--brd)');
@@ -4409,7 +4416,7 @@ function renderReleaseList() {
       badgeCur.textContent = 'CURRENT';
       headerRow.appendChild(badgeCur);
     }
-    if (idx === 0 && !r.prerelease) {
+    if (r.tag === _latestReleaseTag) {
       var badgeLat = document.createElement('span');
       badgeLat.className = 'badge';
       badgeLat.style.background = 'rgba(0,255,100,0.15)';
