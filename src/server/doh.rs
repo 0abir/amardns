@@ -750,7 +750,7 @@ pub async fn process_dns_wire_packet_full(
     state.brain.record_sequence(&q.name);
     let prefetch_cands = state.brain.get_prefetch_candidates(&q.name);
     for cand in prefetch_cands {
-        if !state.is_domain_blocked(&cand) {
+        if !state.is_domain_blocked(&cand) && !state.cache.has_fresh_answer(&cand, 1).await {
             if let Ok(permit) = state.prefetch_semaphore.clone().try_acquire_owned() {
                 let state_p = state.clone();
                 tokio::spawn(async move {
@@ -782,7 +782,9 @@ pub async fn process_dns_wire_packet_full(
                         {
                             return;
                         }
-                        state_p.cache.insert(&cand, 1, resp, 300).await;
+                        if let Some(ttl) = crate::dns::parser::extract_min_ttl(&resp) {
+                            state_p.cache.insert(&cand, 1, resp, ttl).await;
+                        }
                     }
                 });
             }

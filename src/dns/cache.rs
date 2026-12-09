@@ -21,7 +21,7 @@ pub enum CacheLookupResult {
 }
 
 pub struct DnsCache {
-    cache: Cache<String, CachedResponse>,
+    cache: Cache<String, Arc<CachedResponse>>,
     neg_cache: Cache<String, (Instant, u32)>,
     neg_hits: AtomicU64,
     swr_hits: AtomicU64,
@@ -54,7 +54,7 @@ impl DnsCache {
         let cache = Cache::builder()
             .max_capacity(max_capacity)
             .time_to_idle(Duration::from_secs(3600))
-            .eviction_listener(move |_key, entry: CachedResponse, _cause| {
+            .eviction_listener(move |_key, entry: Arc<CachedResponse>, _cause| {
                 let stored_len = entry.wire.len() as u64;
                 let uncomp_len = entry.uncompressed_len as u64;
                 atomic_saturating_sub(&comp_listener, stored_len);
@@ -87,6 +87,13 @@ impl DnsCache {
         use std::fmt::Write;
         let _ = write!(key, "{}", qtype);
         key
+    }
+
+    /// Checks TTL metadata without copying, decompressing, or serving the answer.
+    pub async fn has_fresh_answer(&self, qname: &str, qtype: u16) -> bool {
+        self.cache.get(&Self::make_key(qname, qtype)).await.is_some_and(|entry| {
+            entry.created_at.elapsed() < Duration::from_secs(u64::from(entry.original_ttl))
+        })
     }
 
     /// Ultra-fast lookup supporting RFC 8767 Stale-While-Revalidate (Serve-Stale).
@@ -205,7 +212,7 @@ impl DnsCache {
             original_ttl: safe_ttl,
             stale_grace_secs: safe_grace,
         };
-        self.cache.insert(key, entry).await;
+        self.cache.insert(key, Arc::new(entry)).await;
     }
 
     /// Rewrites answer record TTLs to a capped ceiling in DNS wire format
@@ -496,6 +503,28 @@ mod tests {
         // Test missing domain
         let res_miss = cache.get_with_swr("unknown.org", 1, 0x1111).await;
         assert_eq!(res_miss, CacheLookupResult::Miss);
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_freshness_preserves_stale_answers() {
+        let cache = DnsCache::new(100);
+        let response = vec![0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        cache.insert("fresh.example", 1, response.clone(), 10).await;
+        assert!(cache.has_fresh_answer("FRESH.example.", 1).await);
+        assert!(!cache.has_fresh_answer("fresh.example", 28).await);
+
+        let key = DnsCache::make_key("stale.example", 1);
+        cache.cache.insert(key, Arc::new(CachedResponse {
+            uncompressed_len: response.len(),
+            wire: response,
+            is_compressed: false,
+            created_at: Instant::now() - Duration::from_secs(11),
+            original_ttl: 10,
+            stale_grace_secs: 30,
+        })).await;
+        assert!(!cache.has_fresh_answer("stale.example", 1).await);
+        assert_eq!(cache.get_swr_hits(), 0);
+        assert!(matches!(cache.get_with_swr("stale.example", 1, 0x2468).await, CacheLookupResult::Stale(_)));
     }
 
     #[tokio::test]

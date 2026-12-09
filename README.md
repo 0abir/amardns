@@ -296,7 +296,7 @@ Set `AMARDNS_RELEASE_CDN` in the application environment to prefer your mirror f
 - `/releases/latest`, `/releases?per_page=100`, and `/releases/tags/<tag>` serve the corresponding GitHub Releases API JSON.
 - `/download/<tag>/<filename>` serves the release binary, SHA-256 checksum, and Ed25519 signature. Preserve the original asset names and bytes.
 
-AmarDNS falls back to GitHub on mirror request failures. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation still requires a valid signature and checksum. Container deployments use image rollouts.
+AmarDNS falls back to GitHub on mirror request failures. The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation still requires a valid signature and checksum. Container deployments use image rollouts.
 
 ---
 

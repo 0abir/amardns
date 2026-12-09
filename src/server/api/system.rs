@@ -2500,9 +2500,21 @@ async fn fetch_release_bytes(
         url: reqwest::Url,
         max_bytes: usize,
     ) -> Result<bytes::Bytes, String> {
-        let mut response = client.get(url).send().await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?;
+        let mut response = client.get(url).send().await.map_err(|error| error.to_string())?;
+        if let Err(error) = response.error_for_status_ref() {
+            let headers = response.headers();
+            if matches!(response.status().as_u16(), 403 | 429)
+                && (response.status().as_u16() == 429
+                    || headers.contains_key(reqwest::header::RETRY_AFTER)
+                    || headers.get("x-ratelimit-remaining").is_some_and(|value| value == "0"))
+            {
+                return Err(format!(
+                    "Release endpoint rate limited the request (HTTP {}). Try again later or configure AMARDNS_RELEASE_CDN.",
+                    response.status().as_u16()
+                ));
+            }
+            return Err(error.to_string());
+        }
         let mut data = bytes::BytesMut::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             if chunk.len() > max_bytes - data.len() {
@@ -2515,9 +2527,11 @@ async fn fetch_release_bytes(
 
     let cdn_error = match std::env::var("AMARDNS_RELEASE_CDN") {
         Ok(base) if !base.trim().is_empty() => {
-            let url = release_cdn_url(&base, path)?;
-            match get(client, url, max_bytes).await {
-                Ok(data) => return Ok(data),
+            match release_cdn_url(&base, path) {
+                Ok(url) => match get(client, url, max_bytes).await {
+                    Ok(data) => return Ok(data),
+                    Err(error) => Some(error),
+                },
                 Err(error) => Some(error),
             }
         }
@@ -2537,10 +2551,41 @@ pub(crate) async fn fetch_release_metadata(
     client: &reqwest::Client,
     path: &str,
 ) -> Result<serde_json::Value, String> {
+    type CachedMetadata = tokio::sync::Mutex<
+        Option<(std::time::Instant, Result<serde_json::Value, String>)>,
+    >;
+    static LATEST: CachedMetadata = tokio::sync::Mutex::const_new(None);
+    static HISTORY: CachedMetadata = tokio::sync::Mutex::const_new(None);
+
+    let cache = match path {
+        "/releases/latest" => &LATEST,
+        "/releases?per_page=100" => &HISTORY,
+        _ => return request_release_metadata(client, path).await,
+    };
+    let mut entry = cache.lock().await;
+    if let Some((expires, result)) = entry.as_ref()
+        && std::time::Instant::now() < *expires
+    {
+        return result.clone();
+    }
+    let result = request_release_metadata(client, path).await;
+    let ttl = std::time::Duration::from_secs(if result.is_ok() { 300 } else { 60 });
+    *entry = Some((std::time::Instant::now() + ttl, result.clone()));
+    result
+}
+
+async fn request_release_metadata(
+    client: &reqwest::Client,
+    path: &str,
+) -> Result<serde_json::Value, String> {
     let data = fetch_release_bytes(client, path, GITHUB_RELEASE_API, 16 * 1024 * 1024).await?;
     let metadata: serde_json::Value = serde_json::from_slice(&data)
         .map_err(|error| format!("Invalid release metadata: {error}"))?;
-    if !path.starts_with("/releases?") && metadata["tag_name"].as_str().is_none() {
+    if path.starts_with("/releases?") {
+        if !metadata.is_array() {
+            return Err("Expected a list of releases".into());
+        }
+    } else if metadata["tag_name"].as_str().is_none() {
         return Err("Release metadata has no tag name".into());
     }
     Ok(metadata)
