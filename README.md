@@ -178,7 +178,7 @@ Incoming Query (DoH / DoH3 / DoQ / DoT / Plain 53)
 ### 9. Over-The-Air (OTA) Binary Updates & Self-Healing Watchdog
 - **Standardized Binary Path**: The active running AmarDNS engine is always located at `/amardns`.
 - **Automated Fallback Architecture**: Before applying an update, the current binary is automatically backed up to `/amardns.bak`. When a rollback or fallback is requested, `/amardns` is safely rotated to `/amardns-<version_number>` and `/amardns.bak` is restored to `/amardns`.
-- **Signed binary updates**. The in-place updater requires an architecture-specific Ed25519 signature and a SHA-256 checksum. The container image disables in-place updates by default. Roll out a new image to upgrade a container.
+- **Signed binary updates**. The in-place updater requires a SHA-256 checksum and verifies the architecture-specific Ed25519 signature when published. Set `REQUIRE_OTA_SIGNATURE=1` to require a signature for every update. The container image disables in-place updates by default. Roll out a new image to upgrade a container.
 - **Safety Watchdog & Instant Auto-Recovery**: If `/amardns` is accidentally removed or corrupted, the built-in watchdog immediately intercepts the event, restores the software from the newest local archive (`/amardns-*`) or `/amardns.bak`, and triggers a fresh restart via `execve`.
 - **Software Lifecycle Management**: Full control from the interactive console (`software list`, `software remove <file>`, `software fallback`, `software prune`, `rm <file>`) and REST APIs (`/api/system/software`, `/api/system/software/remove`, `/api/system/software/prune`).
 - **Runtime Secrets**. Set `DNS_MASTER_KEY` and other credentials through the container environment.
@@ -296,7 +296,7 @@ Set `AMARDNS_RELEASE_CDN` in the application environment to prefer your mirror f
 - `/releases/latest`, `/releases?per_page=100`, and `/releases/tags/<tag>` serve the corresponding GitHub Releases API JSON.
 - `/download/<tag>/<filename>` serves the release binary, SHA-256 checksum, and Ed25519 signature. Preserve the original asset names and bytes.
 
-AmarDNS falls back to GitHub on mirror request failures. The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation still requires a valid signature and checksum. Container deployments use image rollouts.
+AmarDNS falls back to GitHub on mirror request failures. The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation requires a valid checksum and verifies signatures whenever present. Container deployments use image rollouts.
 
 ---
 

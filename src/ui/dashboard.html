@@ -4509,22 +4509,8 @@ function applyBinaryUpdate(customVer) {
       panel.style.transform = '';
     }
 
-  _fwSetProgress(10, 'INITIALIZING OTA UPDATE…', 'Step 1/6: Handshake');
-  _fwLog('Starting AmarDNS live firmware update pipeline...', 'var(--acc)');
-  if (targetVer) {
-    _fwLog('Selected target release: ' + targetVer, 'var(--warn)');
-  }
-  _fwLog('Target architecture: Linux Musl Static (Zero-GC Edition)', '#94a3b8');
-
-  setTimeout(function() {
-    _fwSetProgress(25, 'QUERYING GITHUB RELEASES…', 'Step 2/6: Discovery');
-    _fwLog('Contacting GitHub Release API for ' + (targetVer || 'latest') + ' & SHA256 checksum...', '#94a3b8');
-  }, 400);
-
-  setTimeout(function() {
-    _fwSetProgress(45, 'DOWNLOADING STATIC BINARY…', 'Step 3/6: Download');
-    _fwLog('Fetching binary stream -> /amardns.download', 'var(--warn)');
-  }, 1000);
+  _fwSetProgress(25, 'REQUESTING UPDATE…', 'Waiting for the server to verify the release');
+  _fwLog('Requested update to ' + (targetVer || 'the latest release') + '.', 'var(--acc)');
 
   toast('Downloading and verifying update…', 'wl', 8000);
 

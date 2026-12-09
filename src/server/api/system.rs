@@ -2755,6 +2755,14 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         .ok_or_else(|| "No assets attached to release".to_string())?;
 
     let is_arm64 = std::env::consts::ARCH == "aarch64";
+    let expected_sig_name = if is_arm64 { "amardns-arm64.sig" } else { "amardns.sig" };
+    let has_signature = assets.iter().any(|asset| asset["name"].as_str() == Some(expected_sig_name));
+    let require_signature = std::env::var("REQUIRE_OTA_SIGNATURE")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if require_signature && !has_signature {
+        return Err(format!("Update refused: release is missing {expected_sig_name}"));
+    }
+
     let binary_asset = assets
         .iter()
         .find(|a| {
@@ -2832,15 +2840,15 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         actual_sha
     );
 
-    let expected_sig_name = if is_arm64 { "amardns-arm64.sig" } else { "amardns.sig" };
-    if !assets.iter().any(|asset| asset["name"].as_str() == Some(expected_sig_name)) {
-        return Err(format!("Update refused: release is missing {expected_sig_name}"));
+    if has_signature {
+        let sig_raw = fetch_release_bytes(
+            &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, 4096,
+        ).await?;
+        verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
+        tracing::info!("[update] Ed25519 release signature verified");
+    } else {
+        tracing::warn!("[update] Release has no Ed25519 signature. Verified SHA-256 checksum.");
     }
-    let sig_raw = fetch_release_bytes(
-        &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, 4096,
-    ).await?;
-    verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
-    tracing::info!("[update] Ed25519 release signature verified");
 
     let (target_bin, tmp_bin, backup_bin) = {
         let root_writable = std::fs::OpenOptions::new()
