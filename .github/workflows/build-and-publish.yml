@@ -15,6 +15,7 @@ on:
         type: choice
         default: alpha
         options:
+          - verify
           - alpha
           - beta
           - ultimate
@@ -42,6 +43,7 @@ jobs:
       publish: ${{ steps.versioning.outputs.publish }}
       patch: ${{ steps.versioning.outputs.patch }}
       promote_from: ${{ steps.versioning.outputs.promote_from }}
+      verify_only: ${{ steps.versioning.outputs.verify_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -64,6 +66,7 @@ jobs:
           TARGET_TAG="v$CARGO_VERSION"
           PATCH=false
           PROMOTE_FROM=""
+          VERIFY_ONLY=false
           if [[ -n "$PATCH_REVISION" ]]; then
             if [[ ! "$PATCH_REVISION" =~ ^[1-9][0-9]{0,7}$ ]]; then
               echo "::error::Patch revision must be a positive integer of at most eight digits."
@@ -71,6 +74,7 @@ jobs:
             fi
             PATCH_BASE="$TARGET_TAG-patch.$PATCH_REVISION"
             case "$PATCH_STAGE" in
+              verify) previous_stage=""; VERIFY_ONLY=true ;;
               alpha) previous_stage="" ;;
               beta) previous_stage=alpha ;;
               ultimate) previous_stage=beta ;;
@@ -98,6 +102,7 @@ jobs:
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           echo "patch=$PATCH" >> "$GITHUB_OUTPUT"
           echo "promote_from=$PROMOTE_FROM" >> "$GITHUB_OUTPUT"
+          echo "verify_only=$VERIFY_ONLY" >> "$GITHUB_OUTPUT"
 
           echo "version=$TARGET_TAG" >> "$GITHUB_OUTPUT"
           echo "prev_tag=$LATEST_RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -351,7 +356,16 @@ jobs:
               "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
           fi
 
+      - name: Save signed candidates for verification
+        if: needs.prepare.outputs.verify_only == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-verification-assets
+          path: release-assets/
+          if-no-files-found: error
+
       - name: Publish GitHub Release
+        if: needs.prepare.outputs.verify_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

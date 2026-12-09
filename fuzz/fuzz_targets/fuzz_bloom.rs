@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     // 2. Wire-format name lookup (label-walking + compression pointer path)
     //    Pass the whole buffer as a fake DNS wire packet starting at offset 0
     let _ = filter.contains_wire(data, 0);
+    let _ = filter.contains_wire_with_subdomains(data, 0);
 
     // 3. Insert a random domain name derived from input and re-query
     if !data.is_empty() {
@@ -36,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
             let domain = format!("{}.example.com", label);
             let mut filter2 = amardns::security::bloom::BloomFilter::for_whitelist();
             filter2.insert(&domain);
-            let _ = filter2.contains(&domain);
+            assert!(filter2.contains(&domain));
             filter2.insert_bytes(data);
             let _ = filter2.contains_bytes(data);
         }

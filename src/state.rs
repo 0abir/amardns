@@ -139,12 +139,26 @@ impl InstantBlockCache {
     }
 }
 
+pub struct FeedWhitelist {
+    pub(crate) bloom: BloomFilter,
+    exact: HashSet<String>,
+    wildcards: HashSet<String>,
+}
+
+impl FeedWhitelist {
+    fn new() -> Self {
+        Self {
+            bloom: BloomFilter::for_whitelist(),
+            exact: HashSet::new(),
+            wildcards: HashSet::new(),
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub threat_bloom: RwLock<BloomFilter>,
-    pub whitelist_bloom: RwLock<BloomFilter>,
-    pub whitelist_exact: RwLock<HashSet<String>>,
-    pub whitelist_wildcards: RwLock<HashSet<String>>,
+    pub feed_whitelist: RwLock<FeedWhitelist>,
     pub fingerprint: crate::security::heuristics::ClientFingerprintTracker,
     pub custom_blocklist: RwLock<HashMap<String, BlockEntry>>,
     pub custom_whitelist: RwLock<HashSet<String>>,
@@ -285,11 +299,9 @@ impl AppState {
             .clamp(2_000.0, 100_000.0) as u64;
 
         Self {
+            threat_bloom: RwLock::new(BloomFilter::for_threat_budget(config.total_mem_cap)),
             config,
-            threat_bloom: RwLock::new(BloomFilter::for_threat_feed()),
-            whitelist_bloom: RwLock::new(BloomFilter::for_whitelist()),
-            whitelist_exact: RwLock::new(HashSet::new()),
-            whitelist_wildcards: RwLock::new(HashSet::new()),
+            feed_whitelist: RwLock::new(FeedWhitelist::new()),
             fingerprint: crate::security::heuristics::ClientFingerprintTracker::new(),
             custom_blocklist: RwLock::new(custom_blocklist),
             custom_whitelist: RwLock::new(custom_whitelist),
@@ -545,7 +557,6 @@ impl AppState {
 
         // 1. Exact Whitelist (Absolute highest priority: Explicit domain whitelist always wins)
         if self.is_exact_whitelisted(&clean) {
-            self.record_detected_whitelist(&clean);
             return (false, false, "whitelisted");
         }
 
@@ -567,9 +578,11 @@ impl AppState {
 
         // 3. Exact Block (Punches a hole right through wildcard whitelists!)
         if let Some(reason) = self.is_exact_blocked(&clean) {
-            self.fast_neg_filter.insert(clean.clone(), (reason, true));
+            if reason != "threat_feed_abir" {
+                self.fast_neg_filter.insert(clean.clone(), (reason, true));
+                self.record_detected_block(&clean, reason);
+            }
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
-            self.record_detected_block(&clean, reason);
             self.log_action(
                 if reason == "threat_feed_abir" {
                     "feed_block"
@@ -583,7 +596,6 @@ impl AppState {
 
         // 4. Wildcard Whitelist (Protects all other subdomains under *.whitelist)
         if self.is_wildcard_whitelisted(&clean) {
-            self.record_detected_whitelist(&clean);
             return (false, false, "whitelist_feed");
         }
 
@@ -597,11 +609,8 @@ impl AppState {
         }
 
         // 6. Global Threat Feed Bloom Filter (Ultra-fast ~30ns check before running heavy heuristics!)
-        if self.is_threat_bloom(&clean) {
-            self.fast_neg_filter
-                .insert(clean.clone(), ("threat_feed_abir", true));
+        if self.is_threat_parent(&clean) {
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
-            self.record_detected_block(&clean, "threat_feed_abir");
             self.log_action("feed_block", &clean);
             return (true, true, "threat_feed_abir");
         }
@@ -763,7 +772,7 @@ impl AppState {
         }
 
         // 6. Global Threat Feed Bloom Filter
-        if self.is_threat_bloom(&clean) {
+        if self.is_threat_parent(&clean) {
             return true;
         }
 
@@ -795,7 +804,7 @@ impl AppState {
             return true;
         }
         // 2. An exact block or threat feed revokes exemption (punches through wildcard whitelist)
-        if self.is_exact_blocked(&clean).is_some() || self.is_threat_bloom(&clean) {
+        if self.is_exact_blocked(&clean).is_some() || self.is_threat_parent(&clean) {
             return false;
         }
         // 3. Dynamic wildcard whitelist exempts subdomains
@@ -966,7 +975,7 @@ impl AppState {
     }
 
     pub fn is_exact_whitelisted(&self, domain: &str) -> bool {
-        if self.whitelist_exact.read().contains(domain) {
+        if self.feed_whitelist.read().exact.contains(domain) {
             return true;
         }
         let guard_wl = self.custom_whitelist.read();
@@ -974,7 +983,7 @@ impl AppState {
     }
 
     pub fn is_exact_blocked(&self, domain: &str) -> Option<&'static str> {
-        let is_wl_apex = self.whitelist_wildcards.read().contains(domain);
+        let is_wl_apex = self.feed_whitelist.read().wildcards.contains(domain);
 
         let guard = self.custom_blocklist.read();
         if let Some(entry) = guard.get(domain) {
@@ -992,98 +1001,51 @@ impl AppState {
     }
 
     pub fn is_whitelist_wildcard(&self, domain: &str) -> bool {
-        let guard = self.whitelist_wildcards.read();
-        if guard.is_empty() {
-            return false;
-        }
-        let wc_self = format!("*.{}", domain);
-        if guard.contains(domain) || guard.contains(&wc_self) {
-            return true;
-        }
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len().saturating_sub(1) {
-            let parent = parts[i..].join(".");
-            let wc = format!("*.{}", parent);
-            if guard.contains(&parent) || guard.contains(&wc) {
-                return true;
-            }
-        }
-        for key in guard.iter() {
-            if key.contains('*') && domain_matches_pattern(key, domain) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn is_whitelist_bloom(&self, domain: &str) -> bool {
-        let guard = self.whitelist_bloom.read();
-        if guard.contains(domain) || guard.contains(&format!("*.{}", domain)) {
-            return true;
-        }
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len().saturating_sub(1) {
-            let suffix = parts[i..].join(".");
-            if guard.contains(&suffix) || guard.contains(&format!("*.{}", suffix)) {
-                return true;
-            }
-        }
-        false
+        let whitelist = self.feed_whitelist.read();
+        whitelist.wildcards.contains(domain)
+            || parent_domains(domain).any(|parent| whitelist.wildcards.contains(parent))
     }
 
     pub fn is_wildcard_whitelisted(&self, domain: &str) -> bool {
-        self.is_whitelist_wildcard(domain)
-            || self.is_custom_wildcard_whitelisted(domain)
-            || self.is_whitelist_bloom(domain)
+        let matches_feed = {
+            let whitelist = self.feed_whitelist.read();
+            whitelist.wildcards.contains(domain)
+                || parent_domains(domain).any(|parent| {
+                    whitelist.exact.contains(parent) || whitelist.wildcards.contains(parent)
+                })
+        };
+        matches_feed || self.is_custom_wildcard_whitelisted(domain)
     }
 
     pub fn is_custom_wildcard_whitelisted(&self, domain: &str) -> bool {
-        let guard_wl = self.custom_whitelist.read();
-        if guard_wl.is_empty() {
+        let rules = self.custom_whitelist.read();
+        if rules.is_empty() {
             return false;
         }
-        let wc_self = format!("*.{}", domain);
-        if guard_wl.contains(&wc_self) {
-            return true;
-        }
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len().saturating_sub(1) {
-            let parent = parts[i..].join(".");
-            let wc = format!("*.{}", parent);
-            if guard_wl.contains(&parent) || guard_wl.contains(&wc) {
-                return true;
-            }
-        }
-        for key in guard_wl.iter() {
-            if key.contains('*') && domain_matches_pattern(key, domain) {
-                return true;
-            }
-        }
-        false
+        let mut wildcard = [0; 255];
+        wildcard_key(domain, &mut wildcard).is_some_and(|key| rules.contains(key))
+            || parent_domains(domain).any(|parent| {
+                rules.contains(parent)
+                    || wildcard_key(parent, &mut wildcard).is_some_and(|key| rules.contains(key))
+            })
+            || rules.iter().any(|rule| rule.contains('*') && domain_matches_pattern(rule, domain))
     }
 
     pub fn is_wildcard_custom_blocked(&self, domain: &str) -> Option<&'static str> {
-        let guard = self.custom_blocklist.read();
-        if guard.is_empty() {
+        let rules = self.custom_blocklist.read();
+        if rules.is_empty() {
             return None;
         }
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len().saturating_sub(1) {
-            let parent = parts[i..].join(".");
-            if let Some(entry) = guard.get(&parent) {
-                return Some(Self::block_reason_tag(&entry.reason));
-            }
-            let wc = format!("*.{}", parent);
-            if let Some(entry) = guard.get(&wc) {
+        let mut wildcard = [0; 255];
+        for parent in parent_domains(domain) {
+            if let Some(entry) = rules.get(parent).or_else(|| {
+                wildcard_key(parent, &mut wildcard).and_then(|key| rules.get(key))
+            }) {
                 return Some(Self::block_reason_tag(&entry.reason));
             }
         }
-        for (key, entry) in guard.iter() {
-            if key.contains('*') && domain_matches_pattern(key, domain) {
-                return Some(Self::block_reason_tag(&entry.reason));
-            }
-        }
-        None
+        rules.iter().find(|(rule, _)| rule.contains('*') && domain_matches_pattern(rule, domain))
+            .map(|(_, entry)| Self::block_reason_tag(&entry.reason))
     }
 
     #[allow(dead_code)]
@@ -1109,39 +1071,9 @@ impl AppState {
         }
     }
 
-    fn is_threat_bloom(&self, domain: &str) -> bool {
-        let guard = self.threat_bloom.read();
-        if guard.contains(domain) {
-            return true;
-        }
-        // Zero-allocation zero-copy subdomain traversal
-        let mut sub = domain;
-        while let Some(idx) = sub.find('.') {
-            sub = &sub[idx + 1..];
-            if !sub.contains('.') {
-                break; // Skip TLD
-            }
-            if guard.contains(sub) {
-                return true;
-            }
-            let wc = format!("*.{}", sub);
-            if guard.contains(&wc) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn record_detected_whitelist(&self, domain: &str) {
-        let clean = domain.trim_end_matches('.').to_ascii_lowercase();
-        if clean.is_empty() {
-            return;
-        }
-        let mut guard = self.custom_whitelist.write();
-        // Cap at 500 to prevent memory growth from auto-whitelisting
-        if guard.len() < 500 && !guard.contains(&clean) {
-            guard.insert(clean);
-        }
+    fn is_threat_parent(&self, domain: &str) -> bool {
+        let filter = self.threat_bloom.read();
+        parent_domains(domain).any(|parent| filter.contains(parent) || filter.contains_wildcard(parent))
     }
 
     pub fn record_heatmap(&self, domain: &str) {
@@ -1321,6 +1253,21 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     p_idx == p_bytes.len()
 }
 
+/// Yields parent names without copying, excluding the top-level label.
+fn parent_domains(domain: &str) -> impl Iterator<Item = &str> {
+    let last_dot = domain.rfind('.').unwrap_or(0);
+    domain.match_indices('.')
+        .take_while(move |(dot, _)| *dot < last_dot)
+        .map(|(dot, _)| &domain[dot + 1..])
+}
+
+fn wildcard_key<'a>(suffix: &str, buffer: &'a mut [u8; 255]) -> Option<&'a str> {
+    let slot = buffer.get_mut(..suffix.len() + 2)?;
+    slot[..2].copy_from_slice(b"*.");
+    slot[2..].copy_from_slice(suffix.as_bytes());
+    std::str::from_utf8(slot).ok()
+}
+
 /// Matches a domain against an exact domain, an apex/subdomain rule (*.domain.tld or domain.tld), or a glob pattern
 pub fn domain_matches_pattern(pattern: &str, domain: &str) -> bool {
     let clean_pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -1394,66 +1341,46 @@ pub fn normalize_instant_block_line(raw: &str) -> Option<String> {
     Some(h)
 }
 
-/// Normalizes raw blocklist feed lines, stripping wildcards, protocols, comments, and IP prefixes.
+/// Normalizes a feed rule for callers that need to store an owned domain.
 pub fn normalize_blocklist_line(raw: &str) -> Option<String> {
-    let mut h = raw.trim().to_ascii_lowercase();
-    if h.is_empty() {
+    blocklist_domain(raw).map(str::to_ascii_lowercase)
+}
+
+fn blocklist_domain(raw: &str) -> Option<&str> {
+    let mut domain = raw.trim();
+    if matches!(domain.as_bytes().first()?, b'#' | b'!' | b'@' | b';' | b'/' | b'[' | b'$') {
         return None;
     }
-    let first = h.as_bytes()[0];
-    if matches!(first, b'#' | b'!' | b'@' | b';' | b'/' | b'[' | b'$') {
-        return None;
+    domain = domain.strip_prefix("||").or_else(|| domain.strip_prefix('|')).unwrap_or(domain);
+    domain = domain.strip_prefix("*.").or_else(|| domain.strip_prefix('*')).unwrap_or(domain);
+    domain = domain.split_once('$').map_or(domain, |(before, _)| before);
+    domain = domain.strip_suffix('^').unwrap_or(domain);
+    if domain.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("local=/")) {
+        domain = &domain[7..];
     }
-    if h.starts_with("@@") {
-        return None;
-    }
-    if h.starts_with("||") {
-        h = h[2..].to_string();
-    }
-    if h.starts_with('|') {
-        h = h[1..].to_string();
-    }
-    if h.starts_with("*.") {
-        h = h[2..].to_string();
-    } else if h.starts_with('*') {
-        h = h[1..].to_string();
-    }
-    if let Some(idx) = h.find('$') {
-        h = h[..idx].to_string();
-    }
-    if h.ends_with('^') {
-        h = h[..h.len() - 1].to_string();
-    }
-    if h.starts_with("local=/") {
-        h = h[7..].to_string();
-    }
-    if h.ends_with('/') {
-        h = h[..h.len() - 1].to_string();
-    }
-    if let Some(idx) = h.find(|c: char| c.is_whitespace()) {
-        let ip = &h[..idx];
-        if ip == "0.0.0.0" || ip == "127.0.0.1" || ip == "::1" || ip == "::" {
-            h = h[idx..].trim().to_string();
-        } else {
+    domain = domain.strip_suffix('/').unwrap_or(domain);
+    if let Some((host, rest)) = domain.split_once(char::is_whitespace) {
+        if !matches!(host, "0.0.0.0" | "127.0.0.1" | "::1" | "::") {
             return None;
         }
+        domain = rest.trim();
     }
-    h = h.trim_end_matches('.').trim().to_string();
-    if h.is_empty()
-        || !h.contains('.')
-        || h.contains(' ')
-        || h.contains('/')
-        || h.starts_with('-')
-        || h.len() > 253
-    {
-        return None;
-    }
-    if h.chars()
-        .any(|c| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '_' && c != '*')
-    {
-        return None;
-    }
-    Some(h)
+    let domain = domain.trim().trim_end_matches('.');
+    valid_feed_name(domain).then_some(domain)
+}
+
+fn valid_feed_name(domain: &str) -> bool {
+    domain.len() <= 253 && domain.contains('.') && domain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+fn feed_is_complete(received: usize, expected: usize, previous: usize) -> bool {
+    // Metadata and feed may update at slightly different times. When metadata is
+    // unavailable, retain the previous feed rather than silently dropping a large share.
+    let reference = if expected == 0 { previous } else { expected };
+    received > 0 && received >= reference.saturating_sub(reference / 20)
 }
 
 impl AppState {
@@ -1495,13 +1422,13 @@ impl AppState {
             crate::http_client::bounded_text(response, limit).await
         }
 
-        async fn fetch_block_feed(client: &reqwest::Client, url: String) -> Result<(BloomFilter, usize), String> {
+        async fn fetch_block_feed(client: &reqwest::Client, url: String, total_memory_mib: f64) -> Result<(BloomFilter, usize), String> {
             let response = client.get(url).send().await.map_err(|error| error.to_string())?;
-            let mut filter = BloomFilter::for_threat_feed();
+            let mut filter = BloomFilter::for_threat_budget(total_memory_mib);
             let mut count = 0;
             crate::http_client::for_each_feed_line(response, 64 * 1024 * 1024, |line| {
-                if let Some(domain) = normalize_blocklist_line(line) {
-                    filter.insert(&domain);
+                if let Some(domain) = blocklist_domain(line) {
+                    filter.insert(domain);
                     count += 1;
                 }
             }).await?;
@@ -1509,7 +1436,7 @@ impl AppState {
         }
 
         let (block_feed, w_opt, tb_opt, tw_opt) = tokio::join!(
-            fetch_block_feed(&client, block_url_raw),
+            fetch_block_feed(&client, block_url_raw, self.config.total_mem_cap),
             fetch_feed_text(&client, white_url_raw, 4 * 1024 * 1024),
             fetch_feed_text(&client, tb_url_raw, 4096),
             fetch_feed_text(&client, tw_url_raw, 4096),
@@ -1561,7 +1488,7 @@ impl AppState {
                     false
                 };
                 let clean = d.trim_end_matches('.').to_string();
-                if !clean.is_empty() && clean.contains('.') {
+                if valid_feed_name(&clean) {
                     if block_filter.as_ref().is_some_and(|filter| filter.contains(&clean)) {
                         crossmatched_overlap += 1;
                     }
@@ -1576,17 +1503,35 @@ impl AppState {
             }
         }
 
-        // Safety Guard: if remote feeds failed to return any valid domains,
-        // NEVER wipe out existing in-memory Bloom filters with empty ones!
-        if block_count == 0 && white_count == 0 {
-            let err_msg = "Threat feed sync failed: both blocklist and whitelist feeds returned 0 domains. Existing in-memory threat filters preserved.".to_string();
-            tracing::warn!("[threat_feed] {}", err_msg);
-            return Err(err_msg);
+        let block_complete = feed_is_complete(block_count, expected_block, self.threat_bloom.read().count());
+        let block_safe = block_filter.as_ref().is_some_and(|filter| {
+            let fill = filter.fill_ratio();
+            if fill > 0.5 {
+                tracing::warn!(fill, "Rejecting an overfilled threat filter and retaining the previous rules");
+                return false;
+            }
+            true
+        });
+        let block_ok = block_complete && block_safe;
+        if block_count > 0 && !block_complete {
+            tracing::warn!(block_count, expected_block, "Incomplete threat blocklist retained previous rules");
+        }
+        let white_ok = feed_is_complete(white_count, expected_white, self.feed_whitelist.read().bloom.count());
+        if white_count > 0 && !white_ok {
+            tracing::warn!(white_count, expected_white, "Incomplete whitelist retained previous rules");
+        }
+        if !block_ok && !white_ok {
+            return Err("Threat feeds failed to load or were incomplete. Previous rules retained.".into());
         }
 
         // Atomically swap in new Bloom filters and hash sets only for successfully downloaded feeds
-        if block_count > 0 && let Some(filter) = block_filter {
-            *self.threat_bloom.write() = filter;
+        if block_ok && let Some(filter) = block_filter {
+            if filter.fill_ratio() > 0.4 {
+                tracing::warn!(fill = filter.fill_ratio(), estimated_fp = filter.false_positive_rate(),
+                    "Threat Bloom is nearing saturation for the configured memory budget");
+            }
+            let previous = std::mem::replace(&mut *self.threat_bloom.write(), filter);
+            drop(previous);
             tracing::info!(
                 "[threat-feed] Double-buffered hot-swap complete: {} domains loaded (0 downtime).",
                 block_count
@@ -1600,10 +1545,12 @@ impl AppState {
             }
         }
 
-        if white_count > 0 {
-            *self.whitelist_bloom.write() = new_whitelist_bloom;
-            *self.whitelist_exact.write() = new_exact;
-            *self.whitelist_wildcards.write() = new_wildcards;
+        if white_ok {
+            *self.feed_whitelist.write() = FeedWhitelist {
+                bloom: new_whitelist_bloom,
+                exact: new_exact,
+                wildcards: new_wildcards,
+            };
             if expected_white > 0 {
                 self.expected_whitelist_total
                     .store(expected_white, Ordering::Relaxed);
@@ -1613,15 +1560,15 @@ impl AppState {
             }
         }
 
-        if block_count > 0 && white_count > 0 {
+        if block_ok && white_ok {
             self.feed_overlap_count
                 .store(crossmatched_overlap, Ordering::Relaxed);
         }
 
         let exp_b = self.expected_threat_total.load(Ordering::Relaxed);
         let exp_w = self.expected_whitelist_total.load(Ordering::Relaxed);
-        let is_crossmatched = block_count > 0
-            && white_count > 0
+        let is_crossmatched = block_ok
+            && white_ok
             && (exp_b == 0 || block_count >= exp_b)
             && (exp_w == 0 || white_count >= exp_w);
 
@@ -1630,7 +1577,7 @@ impl AppState {
             block_count, exp_b, white_count, exp_w, is_crossmatched, crossmatched_overlap
         );
 
-        Ok((block_count, white_count))
+        Ok((if block_ok { block_count } else { 0 }, if white_ok { white_count } else { 0 }))
     }
 
     /// Spawns a background retry queue loop for threat feed ingestion with exponential backoff.
@@ -1658,7 +1605,7 @@ impl AppState {
                     attempt
                 );
                 match state.sync_threat_feeds().await {
-                    Ok((b, w)) if b > 0 => {
+                    Ok((b, w)) if b > 0 && w > 0 => {
                         state.log_action(
                             "threat_feed_synced",
                             &format!("Background sync completed: {} blocked & {} whitelist rules ingested", b, w),
@@ -1681,7 +1628,7 @@ impl AppState {
                     Ok(_) | Err(_) => {
                         let current_bloom_cnt = state.threat_bloom.read().count();
                         tracing::warn!(
-                            "[threat_feed] Feed sync attempt #{} failed (0 rules or CDN error). Retrying in background in {}s (current in-memory rules: {})...",
+                            "[threat_feed] Feed sync attempt #{} did not fully load both feeds. Retrying in background in {}s (current in-memory rules: {})...",
                             attempt,
                             delay_secs,
                             current_bloom_cnt
@@ -1756,10 +1703,11 @@ mod tests {
         let config = Config::from_env();
         let state = AppState::new(config);
         state
-            .whitelist_wildcards
+            .feed_whitelist
             .write()
+            .wildcards
             .insert("adguard.com".to_string());
-        state.whitelist_bloom.write().insert("adguard.com");
+        state.feed_whitelist.write().bloom.insert("adguard.com");
 
         assert!(state.is_whitelist_wildcard("sub.adguard.com"));
         assert!(state.is_whitelist_wildcard("deep.sub.adguard.com"));
@@ -1769,7 +1717,37 @@ mod tests {
         assert_eq!(reason, "whitelist_feed");
 
         let wl = state.custom_whitelist.read();
-        assert!(wl.contains("tracker.adguard.com"));
+        assert!(!wl.contains("tracker.adguard.com"));
+    }
+
+    #[tokio::test]
+    async fn bloom_hits_do_not_become_permanent_policy_rules() {
+        let state = AppState::new(Config::from_env());
+        let domain = "feed-only.example.org";
+        state.threat_bloom.write().insert(domain);
+        assert!(state.check_domain(domain).0);
+        assert!(!state.custom_blocklist.read().contains_key(domain));
+        assert!(state.fast_neg_filter.get(domain).is_none());
+        state.threat_bloom.write().clear();
+
+        state.feed_whitelist.write().bloom.insert(domain);
+        assert!(!state.is_whitelisted(domain));
+        assert!(!state.is_whitelisted("sub.feed-only.example.org"));
+        state.feed_whitelist.write().exact.insert(domain.to_owned());
+        assert!(state.is_whitelisted("sub.feed-only.example.org"));
+        assert!(!state.check_domain("sub.feed-only.example.org").0);
+        state.feed_whitelist.write().exact.clear();
+        assert!(!state.is_whitelisted("sub.feed-only.example.org"));
+    }
+
+    #[test]
+    fn partial_feed_does_not_replace_the_previous_filter() {
+        assert!(!feed_is_complete(0, 1000, 1000));
+        assert!(!feed_is_complete(200, 1000, 1000));
+        assert!(!feed_is_complete(200, 0, 1000));
+        assert!(feed_is_complete(1000, 1000, 1000));
+        assert!(feed_is_complete(200, 200, 1000));
+        assert!(feed_is_complete(970, 1000, 1000));
     }
 
     #[test]
@@ -1832,8 +1810,8 @@ mod tests {
         assert!(state.check_domain("000webhost.com").0);
         assert!(state.check_domain("admin.000webhost.com").0);
 
-        // Whitelist bloom filter with subdomain check
-        state.whitelist_bloom.write().insert("internal-service.net");
+        // Exact feed entries retain the feed's existing descendant semantics.
+        state.feed_whitelist.write().exact.insert("internal-service.net".to_owned());
         assert!(!state.check_domain("internal-service.net").0);
         assert!(!state.check_domain("api.internal-service.net").0);
     }
@@ -2219,13 +2197,15 @@ mod tests {
         // 5. High-Performance Bloom Filters (2M Capacity with Near-Zero FP)
         assert_eq!(state.threat_bloom.read().capacity_bits(), 134_217_728);
         assert_eq!(state.threat_bloom.read().memory_bytes(), 16_777_216);
-        assert_eq!(state.whitelist_bloom.read().capacity_bits(), 1_048_576);
+        assert_eq!(state.feed_whitelist.read().bloom.capacity_bits(), 1_048_576);
         state.threat_bloom.write().insert("confirmed-c2-botnet.cc");
         assert!(state.threat_bloom.read().contains("confirmed-c2-botnet.cc"));
         assert!(!state.threat_bloom.read().contains("safe-site.com"));
 
-        state.whitelist_bloom.write().insert("trusted-cdn.com");
-        assert!(state.whitelist_bloom.read().contains("trusted-cdn.com"));
+        state.feed_whitelist.write().bloom.insert("trusted-cdn.com");
+        assert!(state.feed_whitelist.read().bloom.contains("trusted-cdn.com"));
+        assert!(!state.is_exempt("trusted-cdn.com"));
+        state.feed_whitelist.write().exact.insert("trusted-cdn.com".into());
         assert!(state.is_exempt("trusted-cdn.com"));
 
         // 6. AeroCache (W-TinyLFU Wire Cache Engine)

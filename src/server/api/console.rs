@@ -962,17 +962,7 @@ async fn cmd_trace(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
     steps.push("[1/8] Rate Limiter Check: Exempt (Local admin console invocation)".to_string());
 
     // Step 2: Whitelist check
-    let is_wl_exact = state.whitelist_exact.read().contains(&domain);
-    let is_custom_wl = state.custom_whitelist.read().contains(&domain);
-    let is_wl_wildcard = state.whitelist_wildcards.read().iter().any(|w| {
-        if let Some(suffix) = w.strip_prefix("*.") {
-            domain.ends_with(&format!(".{}", suffix))
-        } else {
-            domain == *w || domain.ends_with(&format!(".{}", w))
-        }
-    });
-
-    if is_wl_exact || is_custom_wl || is_wl_wildcard {
+    if state.is_exempt(&domain) {
         steps.push(
             "  -> MATCH: Hard Whitelist rule triggered. Bypassing all threat checks.".to_string(),
         );
@@ -1309,7 +1299,10 @@ async fn cmd_block(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
         return (out, "ok".into());
     }
 
-    let domain = args[0].trim_end_matches('.').to_lowercase();
+    let domain = match crate::security::sanitizer::sanitize_domain(args[0]) {
+        Ok(domain) => domain,
+        Err(error) => return (format!("Invalid domain: {error}"), "error".into()),
+    };
     let reason = if args.len() > 1 && args[1].eq_ignore_ascii_case("--reason") {
         args[2..].join(" ")
     } else {
@@ -1321,20 +1314,24 @@ async fn cmd_block(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
         .unwrap_or_default()
         .as_secs();
 
-    state.custom_blocklist.write().insert(
-        domain.clone(),
-        BlockEntry {
-            domain: domain.clone(),
-            reason: reason.clone(),
-            source: "CONSOLE".into(),
-            tag: "MANUAL".into(),
-            auto: false,
-            created_at: now,
-        },
-    );
-
-    // Sync to bloom filter
-    state.threat_bloom.write().insert(&domain);
+    {
+        let mut rules = state.custom_blocklist.write();
+        if let Err(error) = state.wal.append_block(&domain) {
+            return (format!("Could not save block rule: {error}"), "error".into());
+        }
+        rules.insert(
+            domain.clone(),
+            BlockEntry {
+                domain: domain.clone(),
+                reason: reason.clone(),
+                source: "manual".into(),
+                tag: "MANUAL".into(),
+                auto: false,
+                created_at: now,
+            },
+        );
+    }
+    state.flush_all_caches().await;
 
     (
         format!(
@@ -1349,9 +1346,23 @@ async fn cmd_unblock(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
     if args.is_empty() {
         return ("Usage: unblock <domain>".into(), "error".into());
     }
-    let domain = args[0].trim_end_matches('.').to_lowercase();
-    let removed = state.custom_blocklist.write().remove(&domain).is_some();
+    let domain = match crate::security::sanitizer::sanitize_domain(args[0]) {
+        Ok(domain) => domain,
+        Err(error) => return (format!("Invalid domain: {error}"), "error".into()),
+    };
+    let removed = {
+        let mut rules = state.custom_blocklist.write();
+        if rules.contains_key(&domain) {
+            if let Err(error) = state.wal.remove_rules("B", [domain.as_str()]) {
+                return (format!("Could not remove block rule: {error}"), "error".into());
+            }
+            rules.remove(&domain).is_some()
+        } else {
+            false
+        }
+    };
     if removed {
+        state.flush_all_caches().await;
         (
             format!("Domain '{}' removed from blocklist.", domain),
             "ok".into(),
@@ -1384,9 +1395,18 @@ async fn cmd_whitelist(state: &Arc<AppState>, args: &[&str]) -> (String, String)
         return (out, "ok".into());
     }
 
-    let domain = args[0].trim_end_matches('.').to_lowercase();
-    state.custom_whitelist.write().insert(domain.clone());
-    state.whitelist_exact.write().insert(domain.clone());
+    let domain = match crate::security::sanitizer::sanitize_domain(args[0]) {
+        Ok(domain) => domain,
+        Err(error) => return (format!("Invalid domain: {error}"), "error".into()),
+    };
+    {
+        let mut rules = state.custom_whitelist.write();
+        if let Err(error) = state.wal.append_whitelist(&domain) {
+            return (format!("Could not save whitelist rule: {error}"), "error".into());
+        }
+        rules.insert(domain.clone());
+    }
+    state.flush_all_caches().await;
     (
         format!("Domain '{}' added to whitelist bypass.", domain),
         "ok".into(),
@@ -1397,10 +1417,23 @@ async fn cmd_unwhitelist(state: &Arc<AppState>, args: &[&str]) -> (String, Strin
     if args.is_empty() {
         return ("Usage: unwhitelist <domain>".into(), "error".into());
     }
-    let domain = args[0].trim_end_matches('.').to_lowercase();
-    let removed = state.custom_whitelist.write().remove(&domain);
-    state.whitelist_exact.write().remove(&domain);
+    let domain = match crate::security::sanitizer::sanitize_domain(args[0]) {
+        Ok(domain) => domain,
+        Err(error) => return (format!("Invalid domain: {error}"), "error".into()),
+    };
+    let removed = {
+        let mut rules = state.custom_whitelist.write();
+        if rules.contains(&domain) {
+            if let Err(error) = state.wal.remove_rules("W", [domain.as_str()]) {
+                return (format!("Could not remove whitelist rule: {error}"), "error".into());
+            }
+            rules.remove(&domain)
+        } else {
+            false
+        }
+    };
     if removed {
+        state.flush_all_caches().await;
         (
             format!("Domain '{}' removed from whitelist.", domain),
             "ok".into(),
@@ -1493,7 +1526,7 @@ async fn cmd_cache(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
 
 fn cmd_bloom(state: &AppState) -> String {
     let blk = state.threat_bloom.read().count();
-    let wl = state.whitelist_bloom.read().count();
+    let wl = state.feed_whitelist.read().bloom.count();
     format!(
         "── [ BLOOM FILTER HARDWARE ARRAYS ] ───────────────────────────\nThreat Bloom Elements:    {} items\nWhitelist Bloom Elements: {} items\nHash Strategy:            Coprime murmur3 hashing with zero-alloc bit shifts\nStatus:                   Optimal false-positive bounds (<0.01%)",
         blk, wl

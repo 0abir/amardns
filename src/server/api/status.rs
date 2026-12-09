@@ -124,7 +124,7 @@ pub async fn prometheus_metrics_handler(
 
     let (cache_len, cache_bytes, _, _) = state.cache.get_stats();
     let bloom_cnt = state.threat_bloom.read().count();
-    let wl_bloom = state.whitelist_bloom.read().count();
+    let wl_bloom = state.feed_whitelist.read().bloom.count();
     let brain_cyc = state.brain.training_cycles.load(Ordering::Relaxed);
     let canary_h = state.canary_hits.load(Ordering::Relaxed);
 
@@ -569,7 +569,8 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
         )
     };
     let (wl_bloom_cnt, wl_bloom_fp, wl_bloom_mem) = {
-        let g = state.whitelist_bloom.read();
+        let feed = state.feed_whitelist.read();
+        let g = &feed.bloom;
         (g.count(), g.false_positive_rate(), g.memory_bytes())
     };
     let exp_threat_total = state.expected_threat_total.load(Ordering::Relaxed);

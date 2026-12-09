@@ -285,6 +285,7 @@ All settings are configured via environment variables matching `src/config.rs`:
 | `UPSTREAM_CRON` | `0 0 * * *` | Cron expression for background threat feed sync and ranking. |
 | `UPSTREAM_TZ` | `Asia/Dhaka` | IANA timezone for scheduled maintenance tasks. |
 | `TLS_ENABLED` | `false` | Enable native TLS for the TCP DoH and DoT listeners. |
+| `BLOOM_THREAT_SIZE_MB` | `16` | Threat filter size in MiB. Rounded up to a power of two and bounded to a quarter of `TOTAL_MEM_CAP` so the previous and replacement filters can coexist. |
 | `TLS_CERT_PATH` | *(empty)* | Optional path to custom TLS certificate file (X.509 PEM). |
 | `TLS_KEY_PATH` | *(empty)* | Optional path to custom TLS private key file (PKCS#8 PEM). |
 | `AMARDNS_RELEASE_CDN` | *(empty)* | HTTPS base URL for an operator-managed release CDN or mirror. |
@@ -304,7 +305,7 @@ The release workflow signs both standalone binaries with the persistent Ed25519 
 
 Installations that trust the previous public key need a one-time manual upgrade or container rollout to adopt the signing key introduced in v1.0.45.
 
-To publish a signed rebuild without changing the embedded application version, manually run **Build, Publish Docker Image & Release Binary** with a `patch_revision` and `patch_stage`. Revision `1` at application version `1.0.45` starts at `v1.0.45-patch.1-alpha`. Promote the same source commit to `beta` after repeatable protocol, update, and rollback checks. Promotion reruns the test suite and republishes the exact signed assets and image manifest from the previous stage. Use `ultimate` only after the target deployment and a representative load test meet the acceptance criteria. Increment the patch revision if the source changes after a stage is released. Each stage is a signed prerelease that preserves the original release and `latest` image. Select its full tag explicitly in the dashboard.
+To publish a signed rebuild without changing the embedded application version, manually run **Build, Publish Docker Image & Release Binary** with a `patch_revision` and `patch_stage`. Revision `1` at application version `1.0.45` starts at `v1.0.45-patch.1-alpha`. Promote the same source commit to `beta` after repeatable protocol, update, and rollback checks. Promotion reruns the test suite and republishes the exact signed assets and image manifest from the previous stage. Use `ultimate` only after the target deployment and a representative load test meet the acceptance criteria. Increment the patch revision if the source changes after a stage is released. Each stage is a signed prerelease that preserves the original release and `latest` image. Select its full tag explicitly in the dashboard. Use the `verify` stage to generate signed workflow artifacts for testing without creating a GitHub release or Git tag.
 
 
 ---

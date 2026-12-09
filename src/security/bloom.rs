@@ -1,24 +1,12 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Highly optimized, zero-allocation, cache-friendly in-memory Bloom filter.
-///
-/// Engineered specifically for DNS-scale high-throughput query matching:
-/// 1. Power-of-Two Bitset Sizing: Replaces hardware integer division (%) with single-cycle bitwise masking (&).
-/// 2. Dual Independent 64-bit Hashing: Implements Kirsch-Mitzenmacher double-hashing with two independent,
-///    avalanche-grade 64-bit mixers (FNV-1a golden ratio + Wyhash-style rotated multiplier) followed by SplitMix64.
-/// 3. Coprime Step Guarantee: Ensures h2 is always odd (| 1) so it is mathematically coprime with any power-of-two bitset (gcd(h2, 2^B) = 1),
-///    preventing short cycles and guaranteeing full bitset probe coverage across all k hashes.
-/// 4. Bounds-Check Elimination: Proved by bit_mask invariance, eliminating branch instructions in inner query loops.
-/// 5. Differentiated Memory Profiles:
-///    - Threat Feed (up to 2,000,000 entries): 134,217,728 bits (16MB RAM = 2^27 bits) with k=18 probes,
-///      yielding an infinitesimal ~4.02e-12 false positive rate (~1 in 248,000,000,000 / 1 in 248 billion) at 2,000,000 domains.
-///    - Whitelist (~3k-50k entries): 1,048,576 bits (128KB RAM = 2^20 bits) with k=9 probes,
-///      fitting entirely within CPU L2 cache with ~8.7e-11 false positive rate.
+/// In-memory DNS membership filter with a power-of-two bitset.
+/// Callers that grant an exemption must confirm matches in an exact rule set.
+#[derive(Clone)]
 pub struct BloomFilter {
     words: Vec<u64>,
     num_hashes: u32,
     bit_mask: usize,
-    count: AtomicUsize,
+    count: usize,
+    set_bits: usize,
 }
 
 #[allow(dead_code)]
@@ -45,33 +33,31 @@ impl BloomFilter {
             words: vec![0u64; num_words],
             num_hashes: k,
             bit_mask: bits - 1,
-            count: AtomicUsize::new(0),
+            count: 0,
+            set_bits: 0,
         }
     }
 
-    /// Profile engineered for the global threat blocklist holding up to 2,000,000 domains.
-    /// Uses 134,217,728 bits (16MB RAM = 2^27 bits) with 18 optimal hash probes:
-    /// - For 2,000,000 domains: m/n = 67.11 bits/item, p ~ 4.02e-12 (~1 in 248 billion!).
-    /// - For 1,500,000 domains: m/n = 89.48 bits/item, p ~ 5.64e-14 (~1 in 17 trillion!).
-    /// - For 1,000,000 domains: m/n = 134.22 bits/item, p ~ 6.81e-17 (~1 in 14 quintillion!).
-    /// - For 2,500,000 domains: m/n = 53.69 bits/item, p ~ 2.41e-10 (~1 in 4.1 billion!).
-    /// - At 2M entries, the fill ratio is only ~23.5%, meaning 76.5% of clean queries exit
-    ///   on the VERY FIRST memory probe (average ~1.31 probes on miss).
-    /// - Supports optional BLOOM_THREAT_SIZE_MB env override (default 16MB).
+    /// Standard threat feed profile with an optional operator memory override.
     pub fn for_threat_feed() -> Self {
-        let bits = if let Ok(val) = std::env::var("BLOOM_THREAT_SIZE_MB") {
-            let mb = val.trim().parse::<usize>().unwrap_or(16).clamp(4, 256);
-            (mb * 1024 * 1024 * 8).next_power_of_two()
-        } else {
-            134_217_728usize // 2^27 bits = 16MB RAM = 2,097,152 u64 words
-        };
+        Self::for_threat_budget(f64::INFINITY)
+    }
 
-        let num_hashes = if bits >= 134_217_728 { 18 } else { 12 };
+    /// Keep two feed generations within half of the configured process budget.
+    pub fn for_threat_budget(total_memory_mib: f64) -> Self {
+        let configured = std::env::var("BLOOM_THREAT_SIZE_MB").ok()
+            .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(16)
+            .clamp(4, 256).next_power_of_two();
+        let budget = ((total_memory_mib / 4.0) as usize).clamp(4, 256);
+        let max_mib = 1usize << budget.ilog2();
+        let mib = configured.min(max_mib);
+        let bits = mib * 1024 * 1024 * 8;
         Self {
-            words: vec![0u64; bits / 64],
-            num_hashes,
+            words: vec![0; bits / 64],
+            num_hashes: if mib >= 16 { 18 } else { 12 },
             bit_mask: bits - 1,
-            count: AtomicUsize::new(0),
+            count: 0,
+            set_bits: 0,
         }
     }
 
@@ -87,7 +73,8 @@ impl BloomFilter {
             words: vec![0u64; bits / 64],
             num_hashes: 9,
             bit_mask: bits - 1,
-            count: AtomicUsize::new(0),
+            count: 0,
+            set_bits: 0,
         }
     }
 
@@ -134,6 +121,28 @@ impl BloomFilter {
         Self::dual_hash_bytes(key.trim().trim_end_matches('.').bytes())
     }
 
+    /// Fold the high bits into each probe before applying the bitset mask.
+    /// Masking the progression directly would use only the low bits of both
+    /// hashes and permit many domains to share their entire probe sequence.
+    #[inline(always)]
+    fn probe_index(&self, h1: u64, h2: u64, probe: u32) -> usize {
+        let state = h1.wrapping_add(u64::from(probe).wrapping_mul(h2));
+        ((state ^ (state >> 32)) as usize) & self.bit_mask
+    }
+
+    #[inline]
+    fn contains_hash(&self, h1: u64, h2: u64) -> bool {
+        for probe in 0..self.num_hashes {
+            let index = self.probe_index(h1, h2, probe);
+            // Every index is masked below the size of the allocated power-of-two bitset.
+            let word = unsafe { *self.words.get_unchecked(index >> 6) };
+            if word & (1u64 << (index & 63)) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Inserts a raw byte slice domain into the Bloom filter using bitwise power-of-two masking
     #[inline]
     pub fn insert_bytes(&mut self, key: &[u8]) {
@@ -143,18 +152,17 @@ impl BloomFilter {
         }
 
         let (h1, h2) = Self::dual_hash_bytes(clean.iter().copied());
-        let mask = self.bit_mask;
-        for i in 0..self.num_hashes {
-            let bit_idx = (h1.wrapping_add((i as u64).wrapping_mul(h2)) as usize) & mask;
-            let word_idx = bit_idx >> 6;
-            let bit_pos = bit_idx & 63;
-            // Invariant: bit_idx <= bit_mask < words.len() * 64, hence word_idx < words.len()
-            debug_assert!(word_idx < self.words.len());
-            unsafe {
-                *self.words.get_unchecked_mut(word_idx) |= 1u64 << bit_pos;
-            }
+        let mut new_bits = 0;
+        for probe in 0..self.num_hashes {
+            let index = self.probe_index(h1, h2, probe);
+            let mask = 1u64 << (index & 63);
+            // The bitset is a power of two and probe_index masks all indices.
+            let word = unsafe { self.words.get_unchecked_mut(index >> 6) };
+            new_bits += usize::from(*word & mask == 0);
+            *word |= mask;
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.set_bits += new_bits;
+        self.count += 1;
     }
 
     /// Inserts a string domain into the Bloom filter using bitwise power-of-two masking (zero heap allocation)
@@ -173,19 +181,7 @@ impl BloomFilter {
         }
 
         let (h1, h2) = Self::dual_hash_bytes(clean.iter().copied());
-        let mask = self.bit_mask;
-        for i in 0..self.num_hashes {
-            let bit_idx = (h1.wrapping_add((i as u64).wrapping_mul(h2)) as usize) & mask;
-            let word_idx = bit_idx >> 6;
-            let bit_pos = bit_idx & 63;
-            // Invariant: bit_idx <= bit_mask < words.len() * 64, hence word_idx < words.len()
-            debug_assert!(word_idx < self.words.len());
-            let word = unsafe { *self.words.get_unchecked(word_idx) };
-            if (word & (1u64 << bit_pos)) == 0 {
-                return false;
-            }
-        }
-        true
+        self.contains_hash(h1, h2)
     }
 
     /// Checks whether a domain string may be in the filter with ZERO heap allocations.
@@ -194,167 +190,51 @@ impl BloomFilter {
         self.contains_bytes(key.as_bytes())
     }
 
-    /// Zero-allocation DNS wire format domain lookup in the Bloom filter.
-    /// Traverses raw RFC 1035 labels directly from wire[offset..],
-    /// following compression pointers (0xc0) with loop protection,
-    /// hashing lowercased bytes on the fly without heap String allocation.
-    pub fn contains_wire(&self, wire: &[u8], mut offset: usize) -> bool {
-        if offset >= wire.len() {
+    pub fn contains_wildcard(&self, suffix: &str) -> bool {
+        let clean = clean_domain_bytes(suffix.as_bytes());
+        if clean.is_empty() {
             return false;
         }
-
-        let mut h1 = 0xcbf29ce484222325u64;
-        let mut h2 = 0x517cc1b727220a95u64;
-        let mut first = true;
-        let mut total_len = 0;
-        let mut jumps = 0;
-
-        while offset < wire.len() {
-            let len = wire[offset] as usize;
-            if len == 0 {
-                break;
-            }
-            if (len & 0xc0) == 0xc0 {
-                // RFC 1035 compression pointer (14-bit offset)
-                if offset + 1 >= wire.len() {
-                    return false;
-                }
-                let ptr = ((len & 0x3f) << 8) | (wire[offset + 1] as usize);
-                jumps += 1;
-                if jumps > 16 || ptr >= wire.len() {
-                    return false;
-                }
-                offset = ptr;
-                continue;
-            }
-            if (len & 0xc0) != 0 {
-                // Reserved or invalid RFC 1035 label type
-                return false;
-            }
-            if len > 63 || offset + 1 + len > wire.len() {
-                return false;
-            }
-            offset += 1;
-
-            if !first {
-                h1 ^= b'.' as u64;
-                h1 = h1.wrapping_mul(0x100000001b3);
-                h2 = (h2 ^ (b'.' as u64)).wrapping_mul(0x9e3779b97f4a7c15);
-                h2 = h2.rotate_left(13);
-                total_len += 1;
-            }
-            first = false;
-
-            for &b in &wire[offset..offset + len] {
-                let lower = b.to_ascii_lowercase() as u64;
-                h1 ^= lower;
-                h1 = h1.wrapping_mul(0x100000001b3);
-                h2 = (h2 ^ lower).wrapping_mul(0x9e3779b97f4a7c15);
-                h2 = h2.rotate_left(13);
-            }
-            total_len += len;
-            offset += len;
-            if total_len > 255 {
-                return false;
-            }
-        }
-
-        if first {
-            return false;
-        }
-
-        let h1_mixed = Self::splitmix64(h1);
-        let h2_mixed = Self::splitmix64(h2) | 1;
-
-        let mask = self.bit_mask;
-        for i in 0..self.num_hashes {
-            let bit_idx =
-                (h1_mixed.wrapping_add((i as u64).wrapping_mul(h2_mixed)) as usize) & mask;
-            let word_idx = bit_idx >> 6;
-            let bit_pos = bit_idx & 63;
-            debug_assert!(word_idx < self.words.len());
-            let word = unsafe { *self.words.get_unchecked(word_idx) };
-            if (word & (1u64 << bit_pos)) == 0 {
-                return false;
-            }
-        }
-        true
+        let bytes = b"*.".iter().chain(clean).copied();
+        let (h1, h2) = Self::dual_hash_bytes(bytes);
+        self.contains_hash(h1, h2)
     }
 
-    /// Checks the wire domain and all parent subdomains (e.g. a.b.c.com -> b.c.com -> c.com)
-    /// completely in-place with zero heap allocations, following compression pointers.
+    /// Looks up a complete wire name using bounded stack storage.
+    pub fn contains_wire(&self, wire: &[u8], offset: usize) -> bool {
+        let mut name = [0; 253];
+        decode_wire_name(wire, offset, &mut name)
+            .is_some_and(|len| self.contains_bytes(&name[..len]))
+    }
+
+    /// Looks up a complete wire name and its parent domains, excluding the TLD.
     pub fn contains_wire_with_subdomains(&self, wire: &[u8], offset: usize) -> bool {
-        if offset >= wire.len() {
-            return false;
-        }
-
-        // Collect offsets of each label
-        const MAX_LABELS: usize = 64;
-        let mut label_offsets = [0usize; MAX_LABELS];
-        let mut label_count = 0;
-        let mut scan = offset;
-        let mut jumps = 0;
-
-        while scan < wire.len() && label_count < MAX_LABELS {
-            let len = wire[scan] as usize;
-            if len == 0 {
-                break;
-            }
-            if (len & 0xc0) == 0xc0 {
-                if scan + 1 >= wire.len() {
-                    return false;
-                }
-                let ptr = ((len & 0x3f) << 8) | (wire[scan + 1] as usize);
-                jumps += 1;
-                if jumps > 16 || ptr >= wire.len() {
-                    return false;
-                }
-                scan = ptr;
-                continue;
-            }
-            if (len & 0xc0) != 0 {
-                // Reserved or invalid RFC 1035 label type
-                return false;
-            }
-            if len > 63 || scan + 1 + len > wire.len() {
-                return false;
-            }
-            label_offsets[label_count] = scan;
-            label_count += 1;
-            scan += 1 + len;
-        }
-
-        if label_count == 0 {
-            return false;
-        }
-
-        // Check each subdomain starting from full domain down to 2nd-level domain.
-        // If domain has >= 2 labels, skip the last label (TLD alone, e.g. "com", "net").
-        // If domain has 1 label, check that single label.
-        let check_count = if label_count <= 1 {
-            label_count
-        } else {
-            label_count - 1
-        };
-
-        for &lbl_offset in &label_offsets[..check_count] {
-            if self.contains_wire(wire, lbl_offset) {
+        let mut name = [0; 253];
+        let Some(len) = decode_wire_name(wire, offset, &mut name) else { return false };
+        let mut suffix = &name[..len];
+        loop {
+            if self.contains_bytes(suffix) {
                 return true;
             }
+            let Some(dot) = suffix.iter().position(|byte| *byte == b'.') else { return false };
+            suffix = &suffix[dot + 1..];
+            if !suffix.contains(&b'.') {
+                return false;
+            }
         }
-        false
     }
 
     /// Clears all bits in the bitset and resets counter
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.words.fill(0);
-        self.count.store(0, Ordering::Relaxed);
+        self.count = 0;
+        self.set_bits = 0;
     }
 
     /// Number of inserted items recorded by counter
     pub fn count(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
+        self.count
     }
 
     /// Total capacity in bits
@@ -374,7 +254,7 @@ impl BloomFilter {
 
     /// Mathematical false positive probability based on current inserted item count
     pub fn false_positive_rate(&self) -> f64 {
-        let n = self.count.load(Ordering::Relaxed) as f64;
+        let n = self.count as f64;
         let m = self.capacity_bits() as f64;
         if n == 0.0 || m == 0.0 {
             return 0.0;
@@ -390,8 +270,39 @@ impl BloomFilter {
         if total_bits == 0 {
             return 0.0;
         }
-        let set_bits: u64 = self.words.iter().map(|&w| w.count_ones() as u64).sum();
-        (set_bits as f64) / (total_bits as f64)
+        self.set_bits as f64 / total_bits as f64
+    }
+}
+
+/// Decode the full DNS name before making a policy match. Reject malformed
+/// labels, embedded separators, unterminated names and compression loops.
+fn decode_wire_name(wire: &[u8], mut offset: usize, name: &mut [u8; 253]) -> Option<usize> {
+    let mut written = 0;
+    let mut pointers = 0;
+    loop {
+        let len = usize::from(*wire.get(offset)?);
+        match len {
+            0 => return (written != 0).then_some(written),
+            1..=63 => {
+                let label = wire.get(offset + 1..offset + 1 + len)?;
+                if label.iter().any(|byte| *byte == b'.' || byte.is_ascii_whitespace()) {
+                    return None;
+                }
+                if written != 0 {
+                    *name.get_mut(written)? = b'.';
+                    written += 1;
+                }
+                name.get_mut(written..written + len)?.copy_from_slice(label);
+                written += len;
+                offset += len + 1;
+            }
+            192..=255 => {
+                pointers += 1;
+                if pointers > 16 { return None; }
+                offset = ((len & 63) << 8) | usize::from(*wire.get(offset + 1)?);
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -413,17 +324,6 @@ fn clean_domain_bytes(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
-}
-
-impl Clone for BloomFilter {
-    fn clone(&self) -> Self {
-        Self {
-            words: self.words.clone(),
-            num_hashes: self.num_hashes,
-            bit_mask: self.bit_mask,
-            count: AtomicUsize::new(self.count.load(Ordering::Relaxed)),
-        }
-    }
 }
 
 impl Default for BloomFilter {
@@ -469,13 +369,13 @@ mod tests {
 
     #[test]
     fn test_bloom_filter_threat_profile() {
-        let filter = BloomFilter::for_threat_feed();
+        let mut filter = BloomFilter::for_threat_feed();
         assert_eq!(filter.memory_bytes(), 16_777_216); // Exactly 16MB
         assert_eq!(filter.capacity_bits(), 134_217_728); // 2^27 bits
         assert_eq!(filter.num_hashes(), 18);
 
         // Verify mathematical false-positive rate at 2,000,000 entries is ~4.02e-12 (< 1e-11)
-        filter.count.store(2_000_000, Ordering::Relaxed);
+        filter.count = 2_000_000;
         let fp = filter.false_positive_rate();
         assert!(
             fp < 1e-11,
@@ -483,6 +383,41 @@ mod tests {
             fp
         );
         assert!(fp > 0.0);
+    }
+
+    #[test]
+    fn occupancy_tracks_unique_bits_through_insert_clone_and_reset() {
+        let mut filter = BloomFilter::with_capacity(64, 0.01);
+        filter.insert("One.Example.");
+        let first = filter.set_bits;
+        filter.insert("one.example");
+        assert_eq!(filter.set_bits, first);
+        filter.insert("two.example");
+        assert_eq!(filter.set_bits, filter.words.iter().map(|word| word.count_ones() as usize).sum::<usize>());
+        let before = filter.fill_ratio();
+        let snapshot = filter.clone();
+        filter.clear();
+        assert_eq!(filter.fill_ratio(), 0.0);
+        assert_eq!(filter.count(), 0);
+        assert_eq!(snapshot.fill_ratio(), before);
+        assert!(snapshot.contains("one.example"));
+    }
+
+    #[test]
+    fn probe_sequences_use_upper_bits_and_reject_truncated_names() {
+        let mut filter = BloomFilter::with_capacity(64, 0.01);
+        let projections = |step| (0..filter.num_hashes()).map(|i| filter.probe_index(7, step, i)).collect::<Vec<_>>();
+        assert_ne!(projections(1), projections(1 | (1 << 40)));
+        filter.insert("a.example");
+        assert!(filter.contains_wire(b"\x01a\x07example\x00", 0));
+        assert!(!filter.contains_wire(b"\x01a\x07example", 0));
+        assert!(!filter.contains_wire_with_subdomains(b"\x01a\x07example", 0));
+        assert!(!filter.contains_wire(b"\x09a.example\x00", 0));
+        assert!(!filter.contains_wire_with_subdomains(b"\xc0\x00", 0));
+
+        filter.insert("*.example.com");
+        assert!(filter.contains_wildcard("Example.COM."));
+        assert!(!filter.contains("example.com"));
     }
 
     #[test]
