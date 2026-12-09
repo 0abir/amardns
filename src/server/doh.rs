@@ -65,11 +65,16 @@ pub fn create_doh_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-pub async fn robots_txt_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+fn documentation_host<'a>(uri: &'a axum::http::Uri, headers: &'a HeaderMap) -> &'a str {
+    uri.authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()))
+        .filter(|host| host.parse::<axum::http::uri::Authority>().is_ok())
+        .unwrap_or("localhost")
+}
+
+pub async fn robots_txt_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let content = crate::ui::pages::render_robots_txt(host);
     (
         StatusCode::OK,
@@ -82,11 +87,8 @@ pub async fn robots_txt_handler(headers: HeaderMap) -> Response {
         .into_response()
 }
 
-pub async fn sitemap_xml_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+pub async fn sitemap_xml_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let content = crate::ui::pages::render_sitemap_xml(host);
     (
         StatusCode::OK,
@@ -115,11 +117,8 @@ pub async fn manifest_json_handler() -> Response {
         .into_response()
 }
 
-pub async fn help_page_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+pub async fn help_page_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let fly_machine_id = std::env::var("FLY_MACHINE_ID")
         .or_else(|_| std::env::var("FLY_ALLOC_ID"))
         .unwrap_or_else(|_| "local".to_string());
@@ -136,11 +135,8 @@ pub async fn help_page_handler(headers: HeaderMap) -> Response {
         .into_response()
 }
 
-pub async fn security_page_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+pub async fn security_page_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let fly_machine_id = std::env::var("FLY_MACHINE_ID")
         .or_else(|_| std::env::var("FLY_ALLOC_ID"))
         .unwrap_or_else(|_| "local".to_string());
@@ -157,11 +153,8 @@ pub async fn security_page_handler(headers: HeaderMap) -> Response {
         .into_response()
 }
 
-pub async fn privacy_page_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+pub async fn privacy_page_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let fly_machine_id = std::env::var("FLY_MACHINE_ID")
         .or_else(|_| std::env::var("FLY_ALLOC_ID"))
         .unwrap_or_else(|_| "local".to_string());
@@ -178,11 +171,8 @@ pub async fn privacy_page_handler(headers: HeaderMap) -> Response {
         .into_response()
 }
 
-pub async fn terms_page_handler(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("amardns.fly.dev");
+pub async fn terms_page_handler(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let host = documentation_host(&uri, &headers);
     let fly_machine_id = std::env::var("FLY_MACHINE_ID")
         .or_else(|_| std::env::var("FLY_ALLOC_ID"))
         .unwrap_or_else(|_| "local".to_string());

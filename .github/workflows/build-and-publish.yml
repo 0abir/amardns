@@ -156,13 +156,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push native Docker image
+      - name: Build native Docker image locally
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: ${{ matrix.platform }}
-          push: true
+          load: true
           tags: |
             ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
             ghcr.io/${{ github.repository }}:latest-${{ matrix.arch }}
@@ -174,7 +174,6 @@ jobs:
       - name: Extract & verify static binary natively
         run: |
           IMAGE_TAG="ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}"
-          docker pull "$IMAGE_TAG"
           CID=$(docker create "$IMAGE_TAG")
           mkdir -p artifacts
           docker cp "$CID":/amardns "./artifacts/${{ matrix.bin_name }}"
@@ -182,7 +181,11 @@ jobs:
           chmod +x "./artifacts/${{ matrix.bin_name }}"
 
           # Verify native execution on actual runner hardware (Zero emulation!)
-          "./artifacts/${{ matrix.bin_name }}" --verify
+          verification=$("./artifacts/${{ matrix.bin_name }}" --verify)
+          printf '%s\n' "$verification" | grep -q '^AMARDNS_OK:'
+
+          docker push "$IMAGE_TAG"
+          docker push "ghcr.io/${{ github.repository }}:latest-${{ matrix.arch }}"
 
           # Package and generate SHA-256 checksums
           cd artifacts

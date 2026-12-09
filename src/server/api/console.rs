@@ -426,50 +426,33 @@ async fn cmd_update(args: &[&str]) -> (String, String) {
     let sub = args.first().copied().unwrap_or("check");
     match sub {
         "check" => {
-            let client = match crate::http_client::builder().user_agent("AmarDNS").build() {
-                Ok(c) => c,
-                Err(e) => {
-                    return (
-                        format!("Failed to build HTTP client: {}", e),
-                        "error".into(),
-                    );
-                }
-            };
-            match client
-                .get("https://api.github.com/repos/0abir/amardns/releases/latest")
-                .send()
-                .await
+            let client = match crate::http_client::builder()
+                .https_only(true)
+                .user_agent("AmarDNS")
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
             {
-                Ok(resp) => {
-                    if let Ok(j) = resp.json::<serde_json::Value>().await {
-                        let tag = j["tag_name"].as_str().unwrap_or("unknown");
-                        let cur = env!("CARGO_PKG_VERSION");
-                        let has_active = std::path::Path::new("/amardns").exists();
-                        let has_backup = std::path::Path::new("/amardns.bak").exists();
-                        let mut out = format!(
-                            "Current compiled version: v{}\nLatest release on GitHub: {}\nRunning software (/amardns): {}\nFallback backup (/amardns.bak): {}\n",
-                            cur,
-                            tag,
-                            if has_active { "PRESENT" } else { "ABSENT" },
-                            if has_backup { "READY" } else { "NONE" }
-                        );
-                        if tag.contains(cur) {
-                            out.push_str("Status: AmarDNS is up to date.\n");
-                        } else {
-                            out.push_str("Status: New release available! Run 'update apply' to download and install.\n");
-                        }
-                        (out, "ok".into())
+                Ok(client) => client,
+                Err(error) => return (format!("Failed to build HTTP client: {error}"), "error".into()),
+            };
+            match crate::server::api::system::fetch_release_metadata(&client, "/releases/latest").await {
+                Ok(release) => {
+                    let tag = release["tag_name"].as_str().unwrap_or("unknown");
+                    let current = env!("CARGO_PKG_VERSION");
+                    let active = std::path::Path::new("/amardns").exists();
+                    let backup = std::path::Path::new("/amardns.bak").exists();
+                    let status = if tag.trim_start_matches('v') == current {
+                        "AmarDNS is up to date."
                     } else {
-                        (
-                            "Failed to parse GitHub release metadata.".into(),
-                            "error".into(),
-                        )
-                    }
+                        "A newer release is available."
+                    };
+                    (format!(
+                        "Current compiled version: v{current}\nLatest release: {tag}\nRunning software (/amardns): {}\nFallback backup (/amardns.bak): {}\nStatus: {status}\n",
+                        if active { "PRESENT" } else { "ABSENT" },
+                        if backup { "READY" } else { "NONE" }
+                    ), "ok".into())
                 }
-                Err(e) => (
-                    format!("Failed to query GitHub Releases API: {}", e),
-                    "error".into(),
-                ),
+                Err(error) => (error, "error".into()),
             }
         }
         "list" | "releases" | "versions" => {

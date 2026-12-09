@@ -48,7 +48,6 @@ pub struct ModeSetting {
 #[derive(Deserialize, Debug, Clone)]
 pub struct NuclearWipeReq {
     pub confirm: Option<String>,
-    #[allow(dead_code)]
     #[serde(rename = "nukeToken")]
     pub nuke_token: Option<String>,
 }

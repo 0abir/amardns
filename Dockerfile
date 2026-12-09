@@ -4,16 +4,10 @@ RUN apk add --no-cache musl-dev make gcc ca-certificates
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 
-# Pre-cache dependencies layer
-RUN mkdir -p src && \
-    echo "pub fn dummy() {}" > src/lib.rs && \
-    echo "fn main() {}" > src/main.rs && \
-    cargo build --release --locked && \
-    rm -rf src
-
-# Copy real source code and rebuild only the app binary
 COPY src ./src
-RUN rm -f target/release/deps/amardns* target/release/amardns && cargo build --release --locked
+RUN cargo build --release --locked && \
+    verification=$(./target/release/amardns --verify) && \
+    printf '%s\n' "$verification" | grep -q '^AMARDNS_OK:'
 
 # Setup minimal filesystem essentials for the scratch container
 RUN mkdir -p /empty-tmp /empty-data && chmod 1777 /empty-tmp

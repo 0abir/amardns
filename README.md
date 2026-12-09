@@ -287,6 +287,16 @@ All settings are configured via environment variables matching `src/config.rs`:
 | `TLS_ENABLED` | `false` | Enable native TLS for the TCP DoH and DoT listeners. |
 | `TLS_CERT_PATH` | *(empty)* | Optional path to custom TLS certificate file (X.509 PEM). |
 | `TLS_KEY_PATH` | *(empty)* | Optional path to custom TLS private key file (PKCS#8 PEM). |
+| `AMARDNS_RELEASE_CDN` | *(empty)* | HTTPS base URL for an operator-managed release CDN or mirror. |
+
+### Release CDN
+
+Set `AMARDNS_RELEASE_CDN` in the application environment to prefer your mirror for release checks and standalone update downloads. The mirror should serve these paths relative to the configured base URL.
+
+- `/releases/latest`, `/releases?per_page=100`, and `/releases/tags/<tag>` serve the corresponding GitHub Releases API JSON.
+- `/download/<tag>/<filename>` serves the release binary, SHA-256 checksum, and Ed25519 signature. Preserve the original asset names and bytes.
+
+AmarDNS falls back to GitHub on mirror request failures. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation still requires a valid signature and checksum. Container deployments use image rollouts.
 
 ---
 
@@ -300,7 +310,7 @@ All settings are configured via environment variables matching `src/config.rs`:
    ```
 
 2. At your DNS provider, add the CNAME shown by Fly for your subdomain, or use the A and AAAA records Fly lists. Add any verification record Fly requests. Check issuance with `fly certs check dns.example.com -a amardns`. [Fly.io custom domain guide](https://docs.fly.io/networking/custom-domain)
-3. Set `CUSTOM_DOMAINS=dns.example.com` in the AmarDNS environment. To disable HTTP access via `*.fly.dev`, also set `PLATFORM_DOMAIN=false`.
+3. Set `CUSTOM_DOMAINS=dns.example.com` in the AmarDNS environment. To disable HTTP access via `*.fly.dev`, also set `PLATFORM_DOMAIN=false`. Include each live custom hostname in `CUSTOM_DOMAINS`; the host filter rejects unlisted hostnames even when Fly has issued their TLS certificates.
 4. For DoH, configure Fly Proxy to terminate HTTPS on TCP 443 and forward HTTP to AmarDNS on its configured `PORT` with `HOST=0.0.0.0` and `TLS_ENABLED=false`. Fly provisions and renews the public certificate. Use `https://dns.example.com/dns-query` in your client. [Fly.io public services](https://docs.fly.io/networking/services)
 
 Android Private DNS uses DoT on TCP 853. Fly Proxy can terminate TLS for a TCP service using its `tls` handler with `tls_options.alpn = ["dot"]`, forwarding the raw DNS stream to `DOT_PORT` with `TLS_ENABLED=false`. For TCP passthrough, configure AmarDNS with `TLS_ENABLED=true` and mount your own trusted PEM certificate and key with `TLS_CERT_PATH` and `TLS_KEY_PATH`. [Fly.io public services](https://docs.fly.io/networking/services)
@@ -381,8 +391,8 @@ All endpoints support authentication via `X-Master-Key` / `Authorization: Bearer
 | `/api/reset-cb`, `/api/reset-cb/{key}` | `POST` | Admin | Reset tripped circuit breakers to nominal state. |
 | `/api/self-heal`, `/api/self-heal/{key}` | `DELETE` | Admin | Clear self-healing statistics. |
 | `/api/incident`, `/api/incident/{key}` | `DELETE` | Admin | Clear incident history. |
-| `/api/nuclear-wipe`, `/api/nuclear-wipe/{key}` | `POST` | Admin | Emergency purge of WAL and cached state. |
-| `/api/nuke-token`, `/api/nuke-token/{key}` | `GET` | Admin | Generate single-use time-bound nuclear wipe token. |
+| `/api/nuclear-wipe`, `/api/nuclear-wipe/{key}` | `POST` | Admin | Erases application state and restarts with the deployment settings. The reset targets the local process and reachable running Fly peers. |
+| `/api/nuke-token`, `/api/nuke-token/{key}` | `GET` | Admin | Generates a single-use factory reset token valid for five minutes. |
 | `/api/token`, `/api/token/{key}` | `GET` | Admin | Generate HMAC-signed view-only access token. |
 | `/api/ai/brain`, `/api/ai/brain/{key}` | `GET` | View / Admin | Inspect 8D neural network weights and telemetry. |
 | `/api/ai/export`, `/api/ai/export/{key}` | `GET` | Admin | Export trained neural weights JSON. |

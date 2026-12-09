@@ -193,6 +193,7 @@ pub struct AppState {
     pub dnssec_anchors: crate::dns::dnssec::TrustAnchorStore,
     // HMAC Token Revocation Store and Epoch
     pub token_revocation_epoch: AtomicU64,
+    pub(crate) factory_reset_token: parking_lot::Mutex<Option<(String, std::time::Instant)>>,
     pub revoked_tokens: RwLock<HashSet<String>>,
     // Graceful shutdown coordination channel (false = running, true = shutdown)
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -206,6 +207,7 @@ impl AppState {
         let wal = WalStorage::new(&config.db_path);
         let (raw_blocklist, raw_whitelist, raw_bypasslist, raw_instant_enabled, raw_instant_sources) = wal.load_lists();
         let is_private = config.access_mode_is_private();
+        let token_epoch = crate::factory_reset::token_epoch(&config.db_path);
         let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -340,7 +342,8 @@ impl AppState {
             last_sse_broadcast_ms: AtomicU64::new(0),
             is_feed_syncing: AtomicBool::new(false),
             dnssec_anchors: crate::dns::dnssec::TrustAnchorStore::global().clone(),
-            token_revocation_epoch: AtomicU64::new(0),
+            token_revocation_epoch: AtomicU64::new(token_epoch),
+            factory_reset_token: parking_lot::Mutex::new(None),
             revoked_tokens: RwLock::new(HashSet::new()),
             shutdown_tx,
             shutdown_rx,
@@ -354,12 +357,8 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-        let cache_path = if std::path::Path::new("/data").exists() {
-            "/data/root-anchors.xml"
-        } else {
-            "root-anchors.xml"
-        };
-        if let Err(error) = self.dnssec_anchors.sync_from_iana(&client, Some(cache_path)).await {
+        let cache_path = crate::factory_reset::trust_anchor_cache_path(&self.config.db_path);
+        if let Err(error) = self.dnssec_anchors.sync_from_iana(&client, cache_path.to_str()).await {
             tracing::warn!("[dnssec] Retaining current trust anchors after refresh failed: {error}");
         }
     }

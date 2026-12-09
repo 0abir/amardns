@@ -4663,55 +4663,44 @@ function rollbackBinaryUpdate() {
 
 // Nuclear wipe
 function nuclearWipe(){
-  var confirm_val=document.getElementById('nuke-confirm').value.trim();
-  if(confirm_val!=='NUKE'){toast('Type NUKE to confirm','er');return;}
-  uiConfirm('Reset all data from PulseDB & AeroCache? System state will be wiped to zero and reinitialized.', {
-    title: 'CRITICAL // NUCLEAR FACTORY RESET',
-    confirmText: 'EXECUTE NUCLEAR RESET',
+  var input=document.getElementById('nuke-confirm');
+  if(input.value.trim()!=='NUKE'){toast('Type NUKE to confirm','er');return;}
+  uiConfirm('Erase rules, learned data, caches, and logs, then restart with the deployed settings?', {
+    title: 'Factory reset',
+    confirmText: 'Erase and restart',
     danger: true
   }, function(ok){
-    if(!ok) return;
-    var btn=document.querySelector('.btn-nuke');btn.disabled=true;
-    var res=document.getElementById('nuke-result');
-    res.innerHTML='<span style="color:var(--acc)">Saving brain backup…</span>';
-    api('/api/ai/export').then(function(bd){
-    function _afterSave(){toast('Brain saved — nuking now','ok',4000);_doNuke(btn,res);}
-    function _saveBlob(raw){var blob=new Blob([raw],{type:'application/json'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='brain-prenuke-'+Date.now()+'.json';a.click();}
-    if(!bd.chunked){_saveBlob(bd.data||JSON.stringify(bd,null,2));_afterSave();}
-    else{
-      var parts=[bd.data],fetches=[];
-      for(var ci=1;ci<bd.totalChunks;ci++){(function(idx){fetches.push(api('/api/ai/export?chunk='+idx).then(function(r){parts[idx]=r.data;}));})(ci);}
-      Promise.all(fetches).then(function(){_saveBlob(parts.join(''));_afterSave();}).catch(function(){toast('Chunk error — nuking anyway','wl',3000);_doNuke(btn,res);});
-    }
-  }).catch(function(){toast('Brain export failed — nuking anyway','wl',3000);_doNuke(btn,res);});
+    if(!ok)return;
+    var btn=document.getElementById('btn-nuke');
+    var result=document.getElementById('nuke-result');
+    btn.disabled=true;
+    result.textContent='Requesting reset…';
+    api('/api/nuke-token').then(function(token){
+      if(!token.nukeToken)throw new Error('Reset token unavailable');
+      return api('/api/nuclear-wipe','POST',{confirm:'NUCLEAR_WIPE_CONFIRMED',nukeToken:token.nukeToken},token.machineId);
+    }).then(function(reset){
+      input.value='';
+      result.textContent=reset.message+(reset.peerError?' '+reset.peerError:'');
+      if(reset.peerError)toast(reset.peerError,'wl',12000);
+      function reconnect(){
+        api('/api/status','GET',null,reset.machineId).then(function(){window.location.reload();})
+          .catch(function(){setTimeout(reconnect,1500);});
+      }
+      setTimeout(reconnect,reset.peerError?8000:2000);
+    }).catch(function(error){
+      result.textContent='Reset failed: '+error.message;
+      btn.disabled=false;
+      toast(error.message,'er');
+    });
   });
-}
-function _doNuke(btn,res){
-  var _nukeToken=null;
-  res.innerHTML='<span style="color:var(--warn)">Requesting nuke token…</span>';
-  var nukeHdrs={'cache-control':'no-store'};
-  if(_KEY){nukeHdrs['authorization']='Bearer '+_KEY;nukeHdrs['x-auth-key']=_KEY;}
-  fetch(BASE+'/api/nuke-token',{headers:nukeHdrs}).then(function(tk_r){return tk_r.json();}).then(function(tk){if(!tk.nukeToken){throw new Error(tk.error||'Token error');}
-  _nukeToken=tk.nukeToken;res.innerHTML='<span style="color:var(--warn)">Executing nuclear wipe…</span>';
-  api('/api/nuclear-wipe','POST',{confirm:'NUCLEAR_WIPE_CONFIRMED',nukeToken:_nukeToken}).then(function(d){
-    res.innerHTML='<span style="color:var(--good)"> '+d.message+'</span>';
-    document.getElementById('nuke-confirm').value='';
-    toast('Nuclear wipe complete','ok',6000);
-    setTimeout(function(){btn.disabled=false;},5000);
-    go();
-  }).catch(function(e){
-    res.innerHTML='<span style="color:var(--bad)">Error: '+e.message+'</span>';
-    btn.disabled=false;
-    toast(e.message,'er');
-  });
-  }).catch(function(e){res.innerHTML='<span style="color:var(--bad)">Token error: '+e.message+'</span>';btn.disabled=false;toast(e.message,'er');});
 }
 
 // API helper — header-only authorization (clean URL paths)
-function api(p,method,body){
+function api(p,method,body,instance){
   var o={method:method||'GET',headers:{'cache-control':'no-store'}};
   if(_KEY){o.headers['x-auth-key']=_KEY;o.headers['authorization']='Bearer '+_KEY;}
-  if(_TARGET_INSTANCE&&_TARGET_INSTANCE!=='rust-machine'&&_TARGET_INSTANCE.length>=14){o.headers['fly-force-instance-id']=_TARGET_INSTANCE;}
+  var target=instance||_TARGET_INSTANCE;
+  if(target&&target!=='rust-machine'&&target.length>=14){o.headers['fly-force-instance-id']=target;}
   if(body){o.headers['content-type']='application/json';o.body=JSON.stringify(body);}
   var qIdx=p.indexOf('?');
   var ep=qIdx!==-1?p.slice(0,qIdx):p;

@@ -3,8 +3,8 @@
 // Matches the dark glassmorphic neon cyberpunk aesthetic with Zero Emojis.
 
 pub fn render_robots_txt(host: &str) -> String {
-    let clean_host = if host.is_empty() || host == "localhost" {
-        "amardns.fly.dev"
+    let clean_host = if host.is_empty() {
+        "localhost"
     } else {
         host
     };
@@ -39,8 +39,8 @@ Sitemap: https://{clean_host}/sitemap.xml
 }
 
 pub fn render_sitemap_xml(host: &str) -> String {
-    let clean_host = if host.is_empty() || host == "localhost" {
-        "amardns.fly.dev"
+    let clean_host = if host.is_empty() {
+        "localhost"
     } else {
         host
     };
@@ -122,8 +122,8 @@ fn page_shell(
     region: &str,
     machine_id: &str,
 ) -> String {
-    let clean_host = if host.is_empty() || host == "localhost" {
-        "amardns.fly.dev"
+    let clean_host = if host.is_empty() {
+        "localhost"
     } else {
         host
     };
@@ -519,8 +519,8 @@ footer.site-footer a:hover {{
 }
 
 pub fn render_help_page(host: &str, region: &str, machine_id: &str) -> String {
-    let clean_host = if host.is_empty() || host == "localhost" {
-        "amardns.fly.dev"
+    let clean_host = if host.is_empty() {
+        "localhost"
     } else {
         host
     };
@@ -719,33 +719,33 @@ mod tests {
 
     #[test]
     fn test_render_robots_txt() {
-        let robots = render_robots_txt("amardns.fly.dev");
+        let robots = render_robots_txt("dns.example.com");
         assert!(robots.contains("User-agent: *"));
         assert!(robots.contains("Allow: /help"));
         assert!(robots.contains("Disallow: /api/"));
-        assert!(robots.contains("Sitemap: https://amardns.fly.dev/sitemap.xml"));
+        assert!(robots.contains("Sitemap: https://dns.example.com/sitemap.xml"));
     }
 
     #[test]
     fn test_render_sitemap_xml() {
-        let sitemap = render_sitemap_xml("amardns.fly.dev");
-        assert!(sitemap.contains("<loc>https://amardns.fly.dev/</loc>"));
-        assert!(sitemap.contains("<loc>https://amardns.fly.dev/help</loc>"));
-        assert!(sitemap.contains("<loc>https://amardns.fly.dev/docs</loc>"));
-        assert!(sitemap.contains("<loc>https://amardns.fly.dev/security</loc>"));
+        let sitemap = render_sitemap_xml("dns.example.com");
+        assert!(sitemap.contains("<loc>https://dns.example.com/</loc>"));
+        assert!(sitemap.contains("<loc>https://dns.example.com/help</loc>"));
+        assert!(sitemap.contains("<loc>https://dns.example.com/docs</loc>"));
+        assert!(sitemap.contains("<loc>https://dns.example.com/security</loc>"));
     }
 
     #[test]
     fn test_render_help_page() {
-        let help = render_help_page("amardns.fly.dev", "sin", "m_12345");
+        let help = render_help_page("dns.example.com", "sin", "m_12345");
         assert!(help.contains("Client Setup &amp; Configuration Guide"));
-        assert!(help.contains("https://amardns.fly.dev/dns-query"));
+        assert!(help.contains("https://dns.example.com/dns-query"));
         assert!(help.contains("SIN"));
     }
 
     #[test]
     fn test_render_security_page() {
-        let sec = render_security_page("amardns.fly.dev", "fra", "m_67890");
+        let sec = render_security_page("dns.example.com", "fra", "m_67890");
         assert!(sec.contains("Security Architecture"));
         assert!(sec.contains("DNSSEC"));
     }

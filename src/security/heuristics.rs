@@ -584,6 +584,7 @@ impl ClientFingerprintTracker {
         nx.retain(|_, v| now.duration_since(v.window_start).as_millis() < NX_WINDOW_MS as u128);
     }
 
+    #[allow(dead_code, reason = "public tracker API and test coverage")]
     pub fn clear(&self) {
         self.fp_map.write().clear();
         self.nx_map.write().clear();

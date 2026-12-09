@@ -970,54 +970,116 @@ pub async fn handle_nuclear_wipe(
             .into_response();
     }
 
-    state.cache.clear().await;
-    state.custom_blocklist.write().clear();
-    state.custom_whitelist.write().clear();
-    state.heatmap.write().clear();
-    state.wal.clear();
-    state.fingerprint.clear();
-    state.recent_actions.write().clear();
-    state.recent_anomalies.write().clear();
-    state.brain.clear();
-
-    // Reset telemetry metrics to zero
-    state.metrics.reset();
-
-    // Reset upstream circuit breakers to healthy closed
-    state.upstreams.reset_cb();
-
-    // Reset DNS access mode to default
-    state.is_private_mode.store(false, Ordering::Relaxed);
-    state.log_action("nuclear_wipe", "System state purged to factory defaults");
-
-    // Automatically rebuild structure: spawn continuous background retry polling until threat feeds succeed
-    state.trigger_background_feed_sync();
-
-    // Cluster peer-sync across Fly.io instances
-    let is_peer_sync = headers.get("x-peer-sync").and_then(|v| v.to_str().ok()) == Some("1");
+    let is_peer_sync = headers.get("x-peer-sync").is_some_and(|value| value == "1");
     if !is_peer_sync {
-        if let Ok(app_name) = std::env::var("FLY_APP_NAME") {
-            let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
-            let master_key = state.config.dns_master_key.clone();
-            tokio::spawn(async move {
-                let peer_host = format!("http://{}.internal:{}/api/nuclear-wipe", app_name, port);
-                let client = crate::http_client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap_or_default();
-                let _ = client
-                    .post(&peer_host)
-                    .header("x-peer-sync", "1")
-                    .header("x-master-key", &master_key)
-                    .header("Authorization", format!("Bearer {}", master_key))
-                    .json(&serde_json::json!({ "confirm": "NUCLEAR_WIPE_CONFIRMED" }))
-                    .send()
-                    .await;
-            });
+        let mut expected = state.factory_reset_token.lock();
+        let valid = expected.as_ref().is_some_and(|(token, expires)| {
+            std::time::Instant::now() < *expires
+                && payload.nuke_token.as_deref().is_some_and(|actual| {
+                    crate::security::auth::constant_time_eq_str(token, actual)
+                })
+        });
+        if !valid {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Missing, expired, or used reset token" })),
+            ).into_response();
         }
+        *expected = None;
     }
 
-    Json(serde_json::json!({ "ok": true, "message": "Nuclear wipe completed & threat feed background sync queued" })).into_response()
+    // Keep the reset running if the browser closes before peers reply.
+    let state = Arc::clone(state);
+    let reset = tokio::spawn(async move {
+        let db_path = state.config.db_path.clone();
+        tokio::task::spawn_blocking(move || crate::factory_reset::schedule(&db_path))
+            .await
+            .map_err(std::io::Error::other)??;
+
+        let peer_error = if is_peer_sync {
+            None
+        } else {
+            schedule_fly_peer_resets(&state.config).await.err()
+        };
+        crate::factory_reset::restart_after_response();
+        Ok::<_, std::io::Error>(peer_error)
+    });
+
+    let peer_error = match reset.await.map_err(std::io::Error::other).and_then(|result| result) {
+        Ok(peer_error) => peer_error,
+        Err(error) => {
+            tracing::error!("[factory-reset] Could not record reset: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": "Could not record factory reset" })),
+            ).into_response();
+        }
+    };
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "restarting": true,
+            "message": "Factory reset scheduled. AmarDNS is restarting.",
+            "peerError": peer_error,
+            "machineId": std::env::var("FLY_MACHINE_ID").ok()
+        })),
+    ).into_response()
+}
+
+async fn schedule_fly_peer_resets(config: &crate::config::Config) -> Result<(), String> {
+    let Ok(app_name) = std::env::var("FLY_APP_NAME") else {
+        return Ok(());
+    };
+    let own_ip: std::net::IpAddr = std::env::var("FLY_PRIVATE_IP")
+        .ok().and_then(|address| address.parse().ok())
+        .ok_or("Cannot identify this Fly Machine's private IP")?;
+    let host = format!("{app_name}.internal");
+    let peers = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), config.port)),
+    ).await.map_err(|_| "Timed out discovering running Fly Machines")?
+        .map_err(|error| format!("Could not discover running Fly Machines: {error}"))?;
+    let peers: std::collections::HashSet<_> = peers.filter(|address| {
+        address.is_ipv6() && address.ip() != own_ip
+    }).collect();
+    if peers.is_empty() {
+        return Ok(());
+    }
+
+    let scheme = if config.is_tls_enabled() { "https" } else { "http" };
+    let client = crate::http_client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build().map_err(|error| error.to_string())?;
+    let mut requests = tokio::task::JoinSet::new();
+    for peer in peers {
+        let request = client
+            .post(format!("{scheme}://{peer}/api/nuclear-wipe"))
+            .header("x-peer-sync", "1")
+            .bearer_auth(&config.dns_master_key)
+            .json(&serde_json::json!({ "confirm": "NUCLEAR_WIPE_CONFIRMED" }));
+        requests.spawn(async move {
+            let result = request.send().await;
+            if !result.as_ref().is_ok_and(|response| response.status() == StatusCode::ACCEPTED) {
+                tracing::warn!("[factory-reset] Fly peer {peer} did not acknowledge a restart reset");
+                return false;
+            }
+            true
+        });
+    }
+    let mut failed = 0;
+    while let Some(result) = requests.join_next().await {
+        if !matches!(result, Ok(true)) {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} running Fly Machine(s) did not acknowledge the reset"));
+    }
+    Ok(())
 }
 
 pub async fn get_nuke_token(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1045,8 +1107,22 @@ pub async fn handle_get_nuke_token(
         )
             .into_response();
     }
-    Json(serde_json::json!({ "ok": true, "nukeToken": "CONFIRMED", "expiresIn": "5m" }))
-        .into_response()
+    let mut bytes = [0u8; 32];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let token = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let expiry = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    *state.factory_reset_token.lock() = Some((token.clone(), expiry));
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "nukeToken": token,
+            "expiresIn": "5m",
+            "machineId": std::env::var("FLY_MACHINE_ID").ok()
+        })),
+    ).into_response()
 }
 
 fn parse_ttl(raw: &str, default_secs: u64) -> u64 {
@@ -1615,6 +1691,7 @@ async fn handle_self_update_check(
     }
 
     let client = match crate::http_client::builder()
+        .https_only(true)
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -1630,37 +1707,28 @@ async fn handle_self_update_check(
     };
 
     let current_version = env!("CARGO_PKG_VERSION");
-    let release_url = "https://api.github.com/repos/0abir/amardns/releases/latest";
-    match client.get(release_url).send().await {
-        Ok(resp) => {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                let tag = json["tag_name"].as_str().unwrap_or("unknown");
-                let has_update = !tag.contains(current_version);
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "current_version": current_version,
-                        "latest_version": tag,
-                        "update_available": has_update,
-                        "running_software": "/amardns",
-                        "has_backup": std::path::Path::new("/amardns.bak").exists(),
-                        "local_binaries": list_software_binaries(),
-                        "html_url": json["html_url"].as_str().unwrap_or("")
-                    })),
-                )
-                    .into_response()
-            } else {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "ok": false, "error": "Failed to parse GitHub release response" })),
-                )
-                    .into_response()
-            }
+    match fetch_release_metadata(&client, "/releases/latest").await {
+        Ok(json) => {
+            let tag = json["tag_name"].as_str().unwrap_or("unknown");
+            let has_update = tag.trim_start_matches('v') != current_version;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "current_version": current_version,
+                    "latest_version": tag,
+                    "update_available": has_update,
+                    "running_software": "/amardns",
+                    "has_backup": std::path::Path::new("/amardns.bak").exists(),
+                    "local_binaries": list_software_binaries(),
+                    "html_url": json["html_url"].as_str().unwrap_or("")
+                })),
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "ok": false, "error": format!("GitHub API unreachable: {}", e) })),
+            Json(serde_json::json!({ "ok": false, "error": e })),
         )
             .into_response(),
     }
@@ -2403,28 +2471,91 @@ fn format_relative_time_str(rfc3339_str: &str) -> String {
     }
 }
 
+const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/0abir/amardns";
+const GITHUB_RELEASE_FILES: &str = "https://github.com/0abir/amardns/releases";
+
+fn release_cdn_url(base: &str, path: &str) -> Result<reqwest::Url, String> {
+    let base = reqwest::Url::parse(base.trim()).map_err(|error| error.to_string())?;
+    if base.scheme() != "https"
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err("AMARDNS_RELEASE_CDN must be an HTTPS base URL without credentials, query, or fragment".into());
+    }
+    reqwest::Url::parse(&format!("{}{path}", base.as_str().trim_end_matches('/')))
+        .map_err(|error| error.to_string())
+}
+
+async fn fetch_release_bytes(
+    client: &reqwest::Client,
+    path: &str,
+    origin: &str,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, String> {
+    async fn get(
+        client: &reqwest::Client,
+        url: reqwest::Url,
+        max_bytes: usize,
+    ) -> Result<bytes::Bytes, String> {
+        let mut response = client.get(url).send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+        let mut data = bytes::BytesMut::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if chunk.len() > max_bytes - data.len() {
+                return Err("Release response exceeds the download size limit".into());
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data.freeze())
+    }
+
+    let cdn_error = match std::env::var("AMARDNS_RELEASE_CDN") {
+        Ok(base) if !base.trim().is_empty() => {
+            let url = release_cdn_url(&base, path)?;
+            match get(client, url, max_bytes).await {
+                Ok(data) => return Ok(data),
+                Err(error) => Some(error),
+            }
+        }
+        _ => None,
+    };
+    let url = reqwest::Url::parse(&format!("{origin}{path}")).map_err(|error| error.to_string())?;
+    get(client, url, max_bytes).await.map_err(|error| {
+        if let Some(cdn_error) = cdn_error {
+            format!("Release CDN request failed: {cdn_error}; GitHub request failed: {error}")
+        } else {
+            format!("GitHub request failed: {error}")
+        }
+    })
+}
+
+pub(crate) async fn fetch_release_metadata(
+    client: &reqwest::Client,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let data = fetch_release_bytes(client, path, GITHUB_RELEASE_API, 16 * 1024 * 1024).await?;
+    let metadata: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|error| format!("Invalid release metadata: {error}"))?;
+    if !path.starts_with("/releases?") && metadata["tag_name"].as_str().is_none() {
+        return Err("Release metadata has no tag name".into());
+    }
+    Ok(metadata)
+}
+
 pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
     let client = crate::http_client::builder()
+        .https_only(true)
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let url = "https://api.github.com/repos/0abir/amardns/releases?per_page=100";
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub API request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
-    }
-
-    let releases_json: Vec<serde_json::Value> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse releases JSON: {}", e))?;
+    let releases_json = fetch_release_metadata(&client, "/releases?per_page=100").await?;
+    let releases_json = releases_json.as_array().ok_or("Expected a list of releases")?;
 
     let is_arm64 = std::env::consts::ARCH == "aarch64";
     let current_pkg_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
@@ -2551,64 +2682,29 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
     }
 
     let client = crate::http_client::builder()
+        .https_only(true)
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let (release_url, is_specific) = match target_version {
-        Some(v) if !v.trim().is_empty() && !v.eq_ignore_ascii_case("latest") => {
-            let trimmed = v.trim();
-            if !trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-            {
-                return Err("Security restriction: invalid characters in version tag. Only alphanumeric, '.', '-', and '_' are permitted.".to_string());
+    let path = match target_version.map(str::trim) {
+        Some(tag) if !tag.is_empty() && !tag.eq_ignore_ascii_case("latest") => {
+            if !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+                return Err("Security restriction: invalid characters in version tag. Only alphanumeric, '.', '-', and '_' are permitted.".into());
             }
-            let clean_tag = if trimmed.starts_with('v') {
-                trimmed.to_string()
-            } else {
-                format!("v{}", trimmed)
-            };
-            (
-                format!(
-                    "https://api.github.com/repos/0abir/amardns/releases/tags/{}",
-                    clean_tag
-                ),
-                true,
-            )
+            let version = tag.strip_prefix('v').unwrap_or(tag);
+            format!("/releases/tags/v{version}")
         }
-        _ => (
-            "https://api.github.com/repos/0abir/amardns/releases/latest".to_string(),
-            false,
-        ),
+        _ => "/releases/latest".to_string(),
     };
-
-    let resp = client
-        .get(&release_url)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub API request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && is_specific {
-            return Err(format!(
-                "Release version '{}' was not found on GitHub. Please check the version catalog.",
-                target_version.unwrap_or("")
-            ));
-        }
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    let release_json = fetch_release_metadata(&client, &path).await?;
+    let tag_name = release_json["tag_name"].as_str()
+        .filter(|tag| tag.starts_with('v') && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .ok_or("Invalid or missing release tag")?;
+    if path.starts_with("/releases/tags/") && !path.ends_with(&format!("/{tag_name}")) {
+        return Err("Release metadata returned a different tag than requested".into());
     }
-
-    let release_json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse release JSON: {}", e))?;
-
-    let tag_name = release_json["tag_name"]
-        .as_str()
-        .unwrap_or("latest")
-        .to_string();
     let assets = release_json["assets"]
         .as_array()
         .ok_or_else(|| "No assets attached to release".to_string())?;
@@ -2631,23 +2727,10 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
             )
         })?;
 
-    let download_url = binary_asset["browser_download_url"]
-        .as_str()
-        .ok_or_else(|| "Missing download URL on binary asset".to_string())?;
-
-    tracing::info!(
-        "[update] Downloading binary ({}) from: {}",
-        tag_name,
-        download_url
-    );
-    let bin_bytes = client
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Binary download request failed: {}", e))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read binary bytes: {}", e))?;
+    let name = binary_asset["name"].as_str().ok_or("Missing binary asset name")?;
+    let bin_bytes = fetch_release_bytes(
+        &client, &format!("/download/{tag_name}/{name}"), GITHUB_RELEASE_FILES, 64 * 1024 * 1024,
+    ).await?;
 
     if bin_bytes.len() < 500_000 {
         return Err(format!(
@@ -2673,18 +2756,11 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
                 .to_string()
         })?;
 
-    let sha_url = sha_asset["browser_download_url"]
-        .as_str()
-        .ok_or_else(|| "Missing download URL for SHA256 asset".to_string())?;
-    let sha_res = client
-        .get(sha_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download SHA256 checksum: {}", e))?;
-    let sha_text = sha_res
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read SHA256 checksum text: {}", e))?;
+    let sha_name = sha_asset["name"].as_str().ok_or("Missing checksum asset name")?;
+    let sha_bytes = fetch_release_bytes(
+        &client, &format!("/download/{tag_name}/{sha_name}"), GITHUB_RELEASE_FILES, 4096,
+    ).await?;
+    let sha_text = std::str::from_utf8(&sha_bytes).map_err(|error| error.to_string())?;
     let expected_sha = sha_text
         .split_whitespace()
         .next()
@@ -2712,20 +2788,12 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
     );
 
     let expected_sig_name = if is_arm64 { "amardns-arm64.sig" } else { "amardns.sig" };
-    let sig_url = assets
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some(expected_sig_name))
-        .and_then(|asset| asset["browser_download_url"].as_str())
-        .ok_or_else(|| format!("Update refused: release is missing {expected_sig_name}"))?;
-    let sig_raw = client
-        .get(sig_url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("Failed to download release signature: {error}"))?
-        .bytes()
-        .await
-        .map_err(|error| format!("Failed to read release signature: {error}"))?;
+    if !assets.iter().any(|asset| asset["name"].as_str() == Some(expected_sig_name)) {
+        return Err(format!("Update refused: release is missing {expected_sig_name}"));
+    }
+    let sig_raw = fetch_release_bytes(
+        &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, 4096,
+    ).await?;
     verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
     tracing::info!("[update] Ed25519 release signature verified");
 
@@ -2970,6 +3038,17 @@ mod tests {
 
         // 5. Cleanup
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_release_cdn_keeps_base_path_and_requires_https() {
+        let base = "https://cdn.example.com/amardns/";
+        let metadata = release_cdn_url(base, "/releases?per_page=100").unwrap();
+        assert_eq!(metadata.as_str(), "https://cdn.example.com/amardns/releases?per_page=100");
+        let binary = release_cdn_url(base, "/download/v1.0.42/amardns").unwrap();
+        assert_eq!(binary.path(), "/amardns/download/v1.0.42/amardns");
+        assert!(release_cdn_url("http://cdn.example.com", "/releases/latest").is_err());
+        assert!(release_cdn_url("https://secret@cdn.example.com", "/releases/latest").is_err());
     }
 
     #[test]

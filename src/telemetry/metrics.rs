@@ -64,7 +64,6 @@ pub struct Metrics {
     boot_timestamp: u64,
     rps_buckets: Mutex<[u32; 60]>,
     rps_idx: Mutex<u64>,
-    rps_smooth: Mutex<f64>,
     rps_peak: Mutex<f64>,
     devices: Mutex<HashMap<String, DeviceEntry>>,
     users: Mutex<HashMap<String, u64>>,
@@ -134,7 +133,6 @@ impl Metrics {
             boot_timestamp: now_unix,
             rps_buckets: Mutex::new([0; 60]),
             rps_idx: Mutex::new(now_unix),
-            rps_smooth: Mutex::new(0.0),
             rps_peak: Mutex::new(0.0),
             devices: Mutex::new(HashMap::new()),
             users: Mutex::new(HashMap::new()),
@@ -294,69 +292,6 @@ impl Metrics {
                     }
                 }
             }
-        }
-    }
-
-    pub fn reset(&self) {
-        self.requests.store(0, Ordering::Relaxed);
-        self.cache_hits.store(0, Ordering::Relaxed);
-        self.cache_misses.store(0, Ordering::Relaxed);
-        self.threat_blocks.store(0, Ordering::Relaxed);
-        self.alike_blocks.store(0, Ordering::Relaxed);
-        self.dga_blocks.store(0, Ordering::Relaxed);
-        self.gsb_blocks.store(0, Ordering::Relaxed);
-        self.rebind_blocks.store(0, Ordering::Relaxed);
-        self.rep_blocks.store(0, Ordering::Relaxed);
-        self.auto_blocks.store(0, Ordering::Relaxed);
-        self.burst_events.store(0, Ordering::Relaxed);
-        self.nx_alarms.store(0, Ordering::Relaxed);
-        self.answer_drifts.store(0, Ordering::Relaxed);
-        self.dcc_hits.store(0, Ordering::Relaxed);
-        self.swarm_alarms.store(0, Ordering::Relaxed);
-        self.dot_queries.store(0, Ordering::Relaxed);
-        self.doh_queries.store(0, Ordering::Relaxed);
-        self.doq_queries.store(0, Ordering::Relaxed);
-        self.doh3_queries.store(0, Ordering::Relaxed);
-        self.plain_queries.store(0, Ordering::Relaxed);
-        self.dnssec_validations.store(0, Ordering::Relaxed);
-        self.dnssec_secure.store(0, Ordering::Relaxed);
-        self.dnssec_bogus.store(0, Ordering::Relaxed);
-        self.dnssec_insecure.store(0, Ordering::Relaxed);
-        self.dnssec_denial_of_existence.store(0, Ordering::Relaxed);
-        self.lat_sub_1ms.store(0, Ordering::Relaxed);
-        self.lat_1_to_5ms.store(0, Ordering::Relaxed);
-        self.lat_5_to_15ms.store(0, Ordering::Relaxed);
-        self.lat_15_to_50ms.store(0, Ordering::Relaxed);
-        self.lat_above_50ms.store(0, Ordering::Relaxed);
-        self.total_lat_micros.store(0, Ordering::Relaxed);
-        self.fast_neg_hits.store(0, Ordering::Relaxed);
-        self.swr_serves.store(0, Ordering::Relaxed);
-        self.prefetch_triggers.store(0, Ordering::Relaxed);
-        self.prefetch_hits.store(0, Ordering::Relaxed);
-        self.ttl_guard_blocks.store(0, Ordering::Relaxed);
-        self.cname_flattened.store(0, Ordering::Relaxed);
-        self.race_wins.store(0, Ordering::Relaxed);
-        self.schedule_blocks.store(0, Ordering::Relaxed);
-        if let Ok(mut b) = self.rps_buckets.lock() {
-            *b = [0; 60];
-        }
-        if let Ok(mut s) = self.rps_smooth.lock() {
-            *s = 0.0;
-        }
-        if let Ok(mut p) = self.rps_peak.lock() {
-            *p = 0.0;
-        }
-        if let Ok(mut d) = self.devices.lock() {
-            d.clear();
-        }
-        if let Ok(mut u) = self.users.lock() {
-            u.clear();
-        }
-        if let Ok(mut n) = self.nx_window.lock() {
-            n.clear();
-        }
-        if let Ok(mut sw) = self.swarm_window.lock() {
-            sw.clear();
         }
     }
 

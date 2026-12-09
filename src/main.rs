@@ -8,6 +8,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod config;
 mod dns;
+mod factory_reset;
 mod http_client;
 mod security;
 mod server;
@@ -228,13 +229,6 @@ fn secs_until_next_cron(target_hour: u32, target_minute: u32, tz_offset_secs: i6
     }
 }
 
-/// Path used to persist the last cron-fired-at Unix timestamp.
-/// Prevents the cron from double-firing when the process restarts inside the
-/// 61-second guard window (e.g. a crash-loop during the firing minute).
-fn cron_stamp_path(db_path: &str) -> String {
-    format!("{}.cron_stamp", db_path)
-}
-
 /// Read the last-fired-at Unix timestamp from disk.  Returns 0 if the file
 /// is absent or unreadable.
 fn read_cron_stamp(path: &str) -> u64 {
@@ -315,6 +309,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    crate::factory_reset::apply_pending(&config.db_path)?;
+
     // 3. Application State
     let state = Arc::new(AppState::new(config.clone()));
 
@@ -380,7 +376,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cron_state = state.clone();
     let cron_expr = config.upstream_cron.clone();
     let cron_tz = config.upstream_tz.clone();
-    let cron_stamp = cron_stamp_path(&config.db_path);
+    let cron_stamp = crate::factory_reset::cron_stamp_path(&config.db_path);
     tokio::spawn(async move {
         // Resolve timezone offset at startup using the full IANA tz database
         // (chrono-tz) with correct DST handling. Falls back to UTC on error.
