@@ -298,6 +298,12 @@ Set `AMARDNS_RELEASE_CDN` in the application environment to prefer your mirror f
 
 AmarDNS falls back to GitHub on mirror request failures. The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation requires a valid checksum and verifies signatures whenever present. Container deployments use image rollouts.
 
+### Release signing
+
+The release workflow signs both standalone binaries with the persistent Ed25519 key in the `AMARDNS_RELEASE_SIGNING_KEY` GitHub Actions secret. It checks both binaries against their published SHA-256 checksums and verifies the signatures against the embedded public key before publishing either signature. Keep the same key for subsequent releases so installed updaters can verify them.
+
+Installations that trust the previous public key need a one-time manual upgrade or container rollout to adopt the signing key introduced in v1.0.45.
+
 ---
 
 ## Custom subdomain on Fly.io

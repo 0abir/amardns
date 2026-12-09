@@ -2651,7 +2651,7 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
 
 /// Official AmarDNS release signing public key (Ed25519, 32 bytes).
 pub const AMARDNS_RELEASE_ED25519_PUBKEY_HEX: &str =
-    "a85b9b7816f8ef1907de3bf270c3298a09cf932bb82f5b6164e2292fca3b3064";
+    "48302a6980147c780c43deb9dde29bdba3ab7c8b0cd63bdd46ec1a7c4fd66fdd";
 
 /// Verifies Ed25519 release signature over binary bytes or SHA256 digest
 pub fn verify_release_signature(

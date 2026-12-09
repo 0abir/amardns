@@ -221,16 +221,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create & push multi-arch Docker manifest
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          echo "Merging native images into multi-arch manifest for $VERSION & latest..."
-          docker buildx imagetools create \
-            -t "ghcr.io/${{ github.repository }}:latest" \
-            -t "ghcr.io/${{ github.repository }}:${VERSION}" \
-            "ghcr.io/${{ github.repository }}:${VERSION}-amd64" \
-            "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
-
       - name: Download release notes
         uses: actions/download-artifact@v8
         with:
@@ -249,6 +239,46 @@ jobs:
           name: artifacts-arm64
           path: ./release-assets
 
+      - name: Sign and verify standalone binaries
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.AMARDNS_RELEASE_SIGNING_KEY }}
+        run: |
+          if [[ -z "$RELEASE_SIGNING_KEY" ]]; then
+            echo "::error::Set AMARDNS_RELEASE_SIGNING_KEY to the PEM private key matching the updater public key."
+            exit 1
+          fi
+
+          signing_dir=$(mktemp -d)
+          trap 'rm -rf "$signing_dir"' EXIT
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$signing_dir/key.pem"
+          unset RELEASE_SIGNING_KEY
+
+          public_key=$(awk -F '"' '/AMARDNS_RELEASE_ED25519_PUBKEY_HEX/ { getline; print $2; exit }' src/server/api/system.rs)
+          [[ "$public_key" =~ ^[0-9a-f]{64}$ ]]
+          # DER SubjectPublicKeyInfo header for a raw Ed25519 public key.
+          printf '%s' "302a300506032b6570032100${public_key}" | xxd -r -p > "$signing_dir/public.der"
+          for binary in amardns amardns-arm64; do
+            (cd release-assets && sha256sum --check --strict "$binary.sha256")
+            asset="./release-assets/$binary"
+            sha256sum "$asset" | cut -d ' ' -f 1 | tr -d '\n' > "$signing_dir/digest"
+            openssl pkeyutl -sign -rawin -inkey "$signing_dir/key.pem" \
+              -in "$signing_dir/digest" -out "$asset.sig"
+            openssl pkeyutl -verify -rawin -pubin -keyform DER \
+              -inkey "$signing_dir/public.der" -in "$signing_dir/digest" -sigfile "$asset.sig"
+          done
+
+      - name: Create & push multi-arch Docker manifest
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          echo "Merging native images into multi-arch manifest for $VERSION & latest..."
+          docker buildx imagetools create \
+            -t "ghcr.io/${{ github.repository }}:latest" \
+            -t "ghcr.io/${{ github.repository }}:${VERSION}" \
+            "ghcr.io/${{ github.repository }}:${VERSION}-amd64" \
+            "ghcr.io/${{ github.repository }}:${VERSION}-arm64"
+
       - name: Publish or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -261,10 +291,12 @@ jobs:
           RELEASE_ASSETS=(
             ./release-assets/amardns
             ./release-assets/amardns.sha256
+            ./release-assets/amardns.sig
             ./release-assets/amardns-linux-amd64.tar.gz
             ./release-assets/amardns-linux-amd64.tar.gz.sha256
             ./release-assets/amardns-arm64
             ./release-assets/amardns-arm64.sha256
+            ./release-assets/amardns-arm64.sig
             ./release-assets/amardns-linux-arm64.tar.gz
             ./release-assets/amardns-linux-arm64.tar.gz.sha256
           )
