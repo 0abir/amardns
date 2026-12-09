@@ -180,6 +180,12 @@ pub async fn start_plain_udp(
                                     continue;
                                 }
 
+                                if state_worker.is_private_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let refused = crate::dns::parser::build_refused_response(&buf[..len]);
+                                    let _ = sock.send_to(&refused, peer).await;
+                                    continue;
+                                }
+
                                 // Fast-Path Microsecond Negative, RFC 8482 ANY & Instant Blocker Absorber (<1µs zero-alloc drop)
                                 if let Some(parsed) = crate::dns::parser::parse_dns_query_opts(&buf[..len], state_worker.config.rfc1035_8bit_labels) {
                                     if let Some(ref q) = parsed.question {
@@ -372,16 +378,23 @@ async fn handle_plain_tcp_conn(
 
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(16));
 
     let writer_task = tokio::spawn(async move {
         while let Some(resp) = rx.recv().await {
             let resp_len = (resp.len() as u16).to_be_bytes();
-            if writer.write_all(&resp_len).await.is_err() || writer.write_all(&resp).await.is_err()
-            {
+            let write_response = async {
+                writer.write_all(&resp_len).await?;
+                writer.write_all(&resp).await
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), write_response).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
     });
 
     loop {
@@ -421,9 +434,13 @@ async fn handle_plain_tcp_conn(
             break;
         }
 
+        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+            break;
+        };
         let state_c = state.clone();
         let tx_c = tx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let resp = crate::server::doh::process_dns_wire_packet(
                 state_c,
                 &query,

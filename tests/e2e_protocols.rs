@@ -101,6 +101,8 @@ async fn test_e2e_all_protocols_suite() {
     config.doq_port = doq_port;
     config.doh3_port = doh3_port;
     config.dns_master_key = "test-master-key".to_string();
+    config.dns_access_mode = "public".to_string();
+    config.custom_domains = vec!["dns.e2e.test".to_string()];
     config.db_path = ":memory:".to_string();
 
     let state = Arc::new(AppState::new(config));
@@ -465,7 +467,71 @@ async fn test_e2e_all_protocols_suite() {
             "DoH3 Transaction ID mismatch"
         );
         assert_ne!(doh3_body[2] & 0x80, 0, "DoH3 QR bit not set to response");
+
+        let denied_request = http::Request::builder()
+            .uri(format!("https://unlisted.e2e.test:{doh3_port}/dns-query"))
+            .body(())
+            .unwrap();
+        let mut denied_stream = send_request.send_request(denied_request).await.unwrap();
+        denied_stream.finish().await.unwrap();
+        assert_eq!(
+            denied_stream.recv_response().await.unwrap().status(),
+            http::StatusCode::NOT_FOUND
+        );
+
+        let oversized_request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("https://localhost:{doh3_port}/dns-query"))
+            .body(())
+            .unwrap();
+        let mut oversized_stream = send_request.send_request(oversized_request).await.unwrap();
+        oversized_stream.send_data(bytes::Bytes::from(vec![0; 4097])).await.unwrap();
+        oversized_stream.finish().await.unwrap();
+        assert_eq!(
+            oversized_stream.recv_response().await.unwrap().status(),
+            http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let admin_client = reqwest::Client::new();
+        let mode_url = format!("http://127.0.0.1:{doh_port}/api/settings/dns-mode");
+        for (mode, status) in [
+            ("private", reqwest::StatusCode::OK),
+            ("unknown", reqwest::StatusCode::BAD_REQUEST),
+        ] {
+            let response = admin_client.post(&mode_url)
+                .bearer_auth("test-master-key")
+                .json(&serde_json::json!({ "mode": mode }))
+                .send().await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        for (token, expected) in [
+            (None, http::StatusCode::FORBIDDEN),
+            (Some("Bearer test-master-key"), http::StatusCode::OK),
+        ] {
+            let mut request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("https://localhost:{doh3_port}/dns-query"));
+            if let Some(token) = token {
+                request = request.header("authorization", token);
+            }
+            let mut stream = send_request.send_request(request.body(()).unwrap()).await.unwrap();
+            stream.send_data(bytes::Bytes::from(query_wire.clone())).await.unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == http::StatusCode::OK {
+                assert_eq!(response.headers()["cache-control"], "private, no-store");
+            }
+        }
     }
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&query_wire, ("127.0.0.1", udp_port)).await.unwrap();
+    let mut reply = [0u8; 512];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut reply))
+        .await.unwrap().unwrap();
+    assert!(len >= 12);
+    assert_eq!(reply[3] & 0x0f, 5, "Private mode must refuse plain DNS");
 
     // Clean teardown across all servers
     state.trigger_shutdown();

@@ -299,8 +299,8 @@ pub fn is_rfc1035_dns_name(domain: &str) -> bool {
 pub fn sanitize_mode(mode_str: &str) -> Result<String, &'static str> {
     let m = mode_str.trim().to_ascii_lowercase();
     match m.as_str() {
-        "strict" | "balance" | "fast" | "stealth" | "off" => Ok(m),
-        _ => Err("invalid DNS mode (must be strict, balance, fast, stealth, or off)"),
+        "public" | "private" => Ok(m),
+        _ => Err("invalid DNS access mode (must be public or private)"),
     }
 }
 
@@ -358,8 +358,8 @@ mod tests {
 
     #[test]
     fn test_sanitize_mode() {
-        assert_eq!(sanitize_mode("strict").unwrap(), "strict");
-        assert_eq!(sanitize_mode("BALANCE").unwrap(), "balance");
+        assert_eq!(sanitize_mode("private").unwrap(), "private");
+        assert_eq!(sanitize_mode("PUBLIC").unwrap(), "public");
         assert!(sanitize_mode("invalid_mode").is_err());
     }
 

@@ -280,11 +280,7 @@ pub fn verify_hmac_token(token: &str, secret: &str, path: &str) -> bool {
 
     // 4. Any legacy or session tokens are strictly downgraded to VIEW_ONLY
     let admin_msg = format!("{}ADMIN_SESSION", prefix);
-    if hmac::verify(&key, admin_msg.as_bytes(), &sig_bytes).is_ok() {
-        return true;
-    }
-
-    false
+    hmac::verify(&key, admin_msg.as_bytes(), &sig_bytes).is_ok()
 }
 
 /// Extracts candidate authentication token/key from path parameter, authorization header, custom headers, or cookies.

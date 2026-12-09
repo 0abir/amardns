@@ -8,16 +8,15 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
     echo "pub fn dummy() {}" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
-    cargo build --release && \
+    cargo build --release --locked && \
     rm -rf src
 
 # Copy real source code and rebuild only the app binary
 COPY src ./src
-RUN rm -f target/release/deps/amardns* target/release/amardns && cargo build --release
+RUN rm -f target/release/deps/amardns* target/release/amardns && cargo build --release --locked
 
 # Setup minimal filesystem essentials for the scratch container
-RUN mkdir -p /empty-tmp /empty-data /staging-certs && chmod 1777 /empty-tmp
-COPY cert[s] /staging-certs/
+RUN mkdir -p /empty-tmp /empty-data && chmod 1777 /empty-tmp
 
 # Create minimal user/group entries for rootless / least-privilege mode
 RUN echo "amardns:x:10001:10001:AmarDNS Resolver:/data:/bin/false" > /staging-passwd && \
@@ -44,9 +43,6 @@ COPY --from=builder /staging-group /etc/group
 # 3. Ultra-optimized static binary
 COPY --from=builder /app/target/release/amardns /amardns
 
-# 4. Certificates mount point / seed bundle
-COPY --from=builder /staging-certs /certs
-
 ENV PORT=443 \
     DOT_PORT=853 \
     DOQ_PORT=853 \
@@ -56,7 +52,8 @@ ENV PORT=443 \
     UDP_HOST=:: \
     DB_PATH=/data/amardns.wal \
     LOG_LEVEL=info \
-    DNS_ACCESS_MODE=public
+    DNS_ACCESS_MODE=public \
+    DISABLE_IN_PLACE_UPDATES=true
 
 VOLUME ["/data"]
 EXPOSE 53/tcp 53/udp 443/tcp 443/udp 853/tcp 853/udp

@@ -277,15 +277,16 @@ async fn host_shield_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    // Exempt internal cluster sync routes, node health check, and ACME challenge endpoints from host shielding
-    if path.starts_with("/internal/")
-        || path == "/health"
-        || path.starts_with("/.well-known/acme-challenge/")
-    {
+    // Exempt internal cluster sync and health checks from host shielding.
+    if path.starts_with("/internal/") || path == "/health" {
         return next.run(req).await;
     }
 
-    let host_opt = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let host_opt = req
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| headers.get(header::HOST).and_then(|host| host.to_str().ok()));
     if !state.config.is_host_allowed(host_opt) {
         let accept_header = headers
             .get(header::ACCEPT)
@@ -533,7 +534,7 @@ pub async fn doh_get_handler(
     }
 
     let wire_bytes = if let Some(base64_dns) = params.dns {
-        match crate::server::acme::b64url_decode(&base64_dns) {
+        match crate::server::base64::b64url_decode(&base64_dns) {
             Ok(b) if b.len() >= 12 => b,
             _ => {
                 return (StatusCode::BAD_REQUEST, "Invalid base64url dns query").into_response();
@@ -594,6 +595,7 @@ pub async fn process_dns_query(
     dev_tag: Option<&str>,
     proto: &str,
 ) -> Response {
+    let private = state.is_private_mode.load(Ordering::Relaxed);
     let (resp_bytes, cache_status, dnssec_status, block_reason) =
         process_dns_wire_packet_full(state, query_wire, client_ip, dev_tag, proto).await;
 
@@ -606,7 +608,11 @@ pub async fn process_dns_query(
         .header(header::CONTENT_TYPE, "application/dns-message")
         .header(
             header::CACHE_CONTROL,
-            format!("public, max-age={}", min_ttl),
+            if private {
+                "private, no-store".to_string()
+            } else {
+                format!("public, max-age={}", min_ttl)
+            },
         )
         .header("x-cache", cache_status)
         .header("x-dnssec", dnssec_status);
@@ -629,6 +635,9 @@ pub async fn process_dns_wire_packet(
     dev_tag: Option<&str>,
     proto: &str,
 ) -> Vec<u8> {
+    if state.is_private_mode.load(Ordering::Relaxed) {
+        return crate::dns::parser::build_refused_response(query_wire);
+    }
     let (resp, _, _, _) =
         process_dns_wire_packet_full(state, query_wire, client_ip, dev_tag, proto).await;
     resp
@@ -1029,7 +1038,7 @@ pub async fn process_dns_wire_packet_full(
                             q.name, rebind_ip
                         ),
                     );
-                    let mut blocked = build_sinkhole_response(query_wire);
+                    let mut blocked = build_blocked_response(query_wire, true);
                     crate::dns::parser::append_ede_to_response(&mut blocked, 15, "REBIND");
                     return (blocked, "BLOCKED", "INSECURE".to_string(), Some("REBIND"));
                 }
@@ -1093,7 +1102,7 @@ pub async fn process_dns_wire_packet_full(
                             q.name, rebind_ip
                         ),
                     );
-                    let mut blocked = build_sinkhole_response(query_wire);
+                    let mut blocked = build_blocked_response(query_wire, true);
                     crate::dns::parser::append_ede_to_response(&mut blocked, 15, "REBIND");
                     return (blocked, "BLOCKED", "INSECURE".to_string(), Some("REBIND"));
                 }
@@ -1209,43 +1218,25 @@ pub async fn process_dns_wire_packet_full(
     };
 
     if let Some((mut upstream_resp, upstream_name)) = resolve_result {
-        // Strict RFC 5452 Section 5.3 Response Validation:
-        // Question name, qtype, and qclass must match the outstanding query
-        if let Some(parsed_resp) = crate::dns::parser::parse_dns_query(&upstream_resp) {
-            if let Some(ref resp_q) = parsed_resp.question {
-                if resp_q.name != q.name || resp_q.qtype != q.qtype || resp_q.qclass != q.qclass {
-                    tracing::warn!(
-                        "[security] Upstream response question mismatch from {}! Expected {}:{}:{}, got {}:{}:{}. Rejecting spoofed/mismatched response.",
-                        upstream_name,
-                        q.name,
-                        q.qtype,
-                        q.qclass,
-                        resp_q.name,
-                        resp_q.qtype,
-                        resp_q.qclass
-                    );
-                    state.log_anomaly(
-                        "upstream_spoof_attempt",
-                        &format!(
-                            "Mismatched upstream response from {}: expected {}:{}, got {}:{}",
-                            upstream_name, q.name, q.qtype, resp_q.name, resp_q.qtype
-                        ),
-                    );
-                    let mut fail = build_servfail_response(query_wire);
-                    crate::dns::parser::append_ede_to_response(
-                        &mut fail,
-                        6,
-                        "Upstream question mismatch",
-                    );
-                    state.metrics.record_latency(query_start.elapsed());
-                    return (
-                        fail,
-                        "SPOOF_REJECTED",
-                        "INSECURE".to_string(),
-                        Some("upstream_spoof"),
-                    );
-                }
-            }
+        let question_matches = crate::dns::parser::parse_dns_query(&upstream_resp)
+            .is_some_and(|response| {
+                response.flags & 0x8000 != 0
+                    && response.question.is_some_and(|question| {
+                        question.name.eq_ignore_ascii_case(&q.name)
+                            && question.qtype == q.qtype
+                            && question.qclass == q.qclass
+                    })
+            });
+        if !question_matches {
+            tracing::warn!("[security] Invalid upstream response question from {upstream_name}");
+            state.log_anomaly(
+                "upstream_spoof_attempt",
+                &format!("Invalid upstream response question from {upstream_name} for {}", q.name),
+            );
+            let mut fail = build_servfail_response(query_wire);
+            crate::dns::parser::append_ede_to_response(&mut fail, 6, "Upstream question mismatch");
+            state.metrics.record_latency(query_start.elapsed());
+            return (fail, "SPOOF_REJECTED", "INSECURE".to_string(), Some("upstream_spoof"));
         }
         let lat = start_upstream.elapsed().as_millis() as u32;
         let rcode = if upstream_resp.len() >= 4 {
@@ -1406,7 +1397,7 @@ pub async fn process_dns_wire_packet_full(
                     false,
                 );
                 state.cache.insert_negative(&q.name, q.qtype, 120).await;
-                let mut blocked = build_sinkhole_response(query_wire);
+                let mut blocked = build_blocked_response(query_wire, true);
                 crate::dns::parser::append_ede_to_response(&mut blocked, 15, "REBIND");
                 state.metrics.record_latency(query_start.elapsed());
                 return (blocked, "BLOCKED", "INSECURE".to_string(), Some("REBIND"));
@@ -2105,7 +2096,13 @@ mod tests {
             "AeroCache must reject caching rebind IPs!"
         );
 
-        // 3. Verify query for rebinding domain does not return private IP
+        // Simulate a private answer left in the cache after a bypass was removed.
+        state
+            .cache
+            .insert_with_grace_allowed("rebind.evil.com", 1, rebind_resp.clone(), 60, 60, true)
+            .await;
+
+        // Verify the cached answer is blocked without relying on a live upstream.
         let query_wire = crate::dns::parser::build_query_wire("rebind.evil.com", 1);
         let client_ip = IpAddr::from([198, 51, 100, 1]);
         let resp =

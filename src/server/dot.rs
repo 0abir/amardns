@@ -167,27 +167,16 @@ pub async fn start_dot_server(
 
                             // 2. Perform Native TLS termination if enabled, otherwise handle stream directly
                             if let Some(acceptor) = acceptor_clone {
-                                match acceptor.accept(stream).await {
-                                    Ok(tls_stream) => {
+                                match tokio::time::timeout(DOT_READ_TIMEOUT, acceptor.accept(stream)).await {
+                                    Ok(Ok(tls_stream)) => {
                                         let sni = tls_stream.get_ref().1.server_name().map(|s| s.to_string());
-                                        let is_private = state_clone.is_private_mode.load(std::sync::atomic::Ordering::Relaxed);
-                                        let dev_tag = if is_private {
-                                            match sni.as_deref().and_then(crate::security::auth::parse_friendly_device_slug) {
-                                                Some(slug) => {
-                                                    debug!("[dot] Authenticated private device slug '{}' via SNI {:?}", slug, sni);
-                                                    Some(slug)
-                                                }
-                                                None => {
-                                                    warn!("[dot] Rejecting DoT connection from {}: Private mode requires a friendly device slug SNI (e.g. love8.dns.example.com), got {:?}", real_client_addr, sni);
-                                                    return;
-                                                }
-                                            }
-                                        } else {
-                                            sni.as_deref().and_then(crate::security::auth::parse_friendly_device_slug)
-                                        };
+                                        let dev_tag = sni
+                                            .as_deref()
+                                            .and_then(crate::security::auth::parse_friendly_device_slug);
                                         handle_dot_connection(tls_stream, real_client_addr, state_clone, dev_tag).await;
                                     }
-                                    Err(e) => {
+                                    Err(_) => debug!("[dot] TLS handshake timed out from {}", real_client_addr),
+                                    Ok(Err(e)) => {
                                         let err_str = e.to_string().to_lowercase();
                                         if err_str.contains("eof")
                                             || err_str.contains("unexpected eof")
@@ -405,6 +394,7 @@ async fn handle_dot_connection<S>(
 
     let (mut reader, mut writer) = tokio::io::split(socket);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(16));
 
     let writer_task = tokio::spawn(async move {
         while let Some(resp) = rx.recv().await {
@@ -412,7 +402,7 @@ async fn handle_dot_connection<S>(
                 break;
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(DOT_WRITE_TIMEOUT, writer.shutdown()).await;
     });
 
     loop {
@@ -447,10 +437,14 @@ async fn handle_dot_connection<S>(
             break;
         }
 
+        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+            break;
+        };
         let state_c = state.clone();
         let tx_c = tx.clone();
         let dev_tag_c = dev_tag.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let resp_bytes = crate::server::doh::process_dns_wire_packet(
                 state_c,
                 &query,

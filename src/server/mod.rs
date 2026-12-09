@@ -1,6 +1,5 @@
-pub mod acme;
 pub mod api;
-pub mod ddns;
+pub(crate) mod base64;
 pub mod doh;
 pub mod doh3;
 pub mod doq;

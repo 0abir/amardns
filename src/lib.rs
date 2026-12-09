@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dns;
+mod http_client;
 pub mod security;
 pub mod server;
 pub mod state;

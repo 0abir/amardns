@@ -640,7 +640,7 @@ pub fn render_security_page(host: &str, region: &str, machine_id: &str) -> Strin
 
 <h2 class="sec-heading">3. Memory Governor &amp; Rate Limiter Architecture</h2>
 <ul class="feat-list">
-  <li><strong>Dynamic Memory Governor:</strong> Operates under a 200MB hard RSS ceiling. At 140MB, proactive eviction runs; at 175MB, emergency cache shedding instantly resets memory to baseline.</li>
+  <li><strong>Dynamic Memory Governor:</strong> With the default 200 MiB target, maintenance starts at 140 MiB of accounted memory and emergency cache shedding starts at 175 MiB. Accounted memory includes a configurable offset added to process RSS.</li>
   <li><strong>Token-Bucket Rate Limiter:</strong> Enforces per-IP and per-device burst limits with automatic CIDR exemptions for private RFC 1918 networks and Carrier-Grade NAT.</li>
   <li><strong>Singleflight Concurrency Coalescing:</strong> Merges identical concurrent queries into a single upstream request, eliminating thundering-herd surges.</li>
 </ul>
@@ -659,28 +659,22 @@ pub fn render_security_page(host: &str, region: &str, machine_id: &str) -> Strin
 
 pub fn render_privacy_page(host: &str, region: &str, machine_id: &str) -> String {
     let content = r##"
-<h1 class="page-title">Privacy Policy &amp; Zero-Log Guarantee</h1>
-<p class="page-sub">AmarDNS is committed to absolute privacy. Your DNS queries belong strictly to you.</p>
+<h1 class="page-title">DNS Data Handling</h1>
+<p class="page-sub">How AmarDNS handles queries, diagnostics, and upstream resolution.</p>
 
-<h2 class="sec-heading">1. Zero-Log Architecture</h2>
-<p style="color:var(--sub);margin-bottom:12px">We operate under a strict zero-logging architecture:</p>
-<ul class="feat-list">
-  <li><strong>No Query IP Logging:</strong> DNS query logs are stored strictly in volatile, ephemeral RAM ring buffers and compressed PulseDB WAL files for real-time live diagnostics.</li>
-  <li><strong>No User Profiling:</strong> We do not build advertising profiles, track browsing habits, or fingerprint individuals.</li>
-  <li><strong>No Data Monetization:</strong> We never sell, lease, or share resolver telemetry with data brokers, ISPs, or government agencies.</li>
-  <li><strong>Encrypted Transports:</strong> All DoH and DoT queries are encrypted with TLS 1.3, shielding queries from local network eavesdroppers.</li>
-</ul>
+<h2 class="sec-heading">Query diagnostics</h2>
+<p style="color:var(--sub);margin-bottom:12px">AmarDNS records query diagnostics in memory. When the server uses a persistent write-ahead log, it can also write query names, client identifiers such as IP addresses or device labels, response codes, timings, and security events to disk. Ask the service operator about access and retention for this deployment.</p>
 
-<h2 class="sec-heading">2. Cache &amp; Ephemeral Memory</h2>
-<p style="color:var(--sub);margin-bottom:12px">Cached DNS records in AeroCache (W-TinyLFU) contain only canonical domain-to-IP mappings provided by authoritative nameservers with standard TTL counters. No client identity is attached to cached records.</p>
+<h2 class="sec-heading">DNS cache</h2>
+<p style="color:var(--sub);margin-bottom:12px">The DNS response cache is shared across clients and indexed by the query name and record type.</p>
 
-<h2 class="sec-heading">3. Third-Party Upstream Resolution</h2>
-<p style="color:var(--sub);margin-bottom:12px">When a domain is not present in the local cache, AmarDNS queries privacy-respecting upstream providers (e.g. Mullvad DNS, Quad9, Cloudflare) via encrypted DoH channels. We do not transmit EDNS Client Subnet (ECS) headers, preserving your exact IP location.</p>
+<h2 class="sec-heading">Encrypted DNS and upstream resolution</h2>
+<p style="color:var(--sub);margin-bottom:12px">DoH, DoT, DoH3, and DoQ use encrypted transports when configured for clients. Conventional DNS on port 53 is plaintext. AmarDNS forwards queries to upstream resolvers when needed and removes EDNS Client Subnet from outbound DoH queries.</p>
 "##;
 
     page_shell(
-        "Privacy Policy & Zero-Log Guarantee",
-        "AmarDNS zero-log privacy policy: absolute encryption, ephemeral RAM processing, and zero tracking or data monetization.",
+        "DNS Data Handling",
+        "How AmarDNS handles DNS queries, diagnostics, and upstream resolution.",
         "/privacy",
         content,
         host,

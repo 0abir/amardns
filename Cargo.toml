@@ -36,8 +36,8 @@ parking_lot = "0.13"
 
 # Serialization & HTTP client for CDN threat feed sync
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+serde_json = "1.0.157"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
 
 # Cryptography & Security
 ring = "0.17"

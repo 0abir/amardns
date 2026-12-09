@@ -296,8 +296,8 @@ fn get_command_list() -> Vec<ConsoleCommandInfo> {
         },
         ConsoleCommandInfo {
             name: "cert".into(),
-            syntax: "cert <status | renew>".into(),
-            description: "Inspect Let's Encrypt TLS certificate validity and SANs".into(),
+            syntax: "cert".into(),
+            description: "Show configured hostnames and the local TLS certificate source".into(),
             category: "Config".into(),
         },
         ConsoleCommandInfo {
@@ -426,7 +426,7 @@ async fn cmd_update(args: &[&str]) -> (String, String) {
     let sub = args.first().copied().unwrap_or("check");
     match sub {
         "check" => {
-            let client = match reqwest::Client::builder().user_agent("AmarDNS").build() {
+            let client = match crate::http_client::builder().user_agent("AmarDNS").build() {
                 Ok(c) => c,
                 Err(e) => {
                     return (
@@ -1612,7 +1612,7 @@ fn cmd_sockets(state: &AppState) -> String {
     out.push_str(&format!(
         " TLS Termination: {}\n",
         if cfg.tls_enabled {
-            "Native TLS (Let's Encrypt / ZeroSSL auto-renew)"
+            "Native TLS"
         } else {
             "Terminated at edge (Fly.io proxy / HTTP upstream)"
         }
@@ -1622,7 +1622,7 @@ fn cmd_sockets(state: &AppState) -> String {
         if cfg.custom_domains.is_empty() {
             "Platform (*.fly.dev) + Internal mesh"
         } else {
-            "Custom DDNS domains enforced"
+            "Custom hostnames enforced"
         }
     ));
 
@@ -1721,20 +1721,12 @@ fn cmd_token(state: &AppState, args: &[&str]) -> (String, String) {
 }
 
 fn cmd_cert(state: &AppState) -> String {
-    let domain = state
-        .config
-        .desec_domains
-        .first()
-        .or(state.config.duckdns_domains.first())
-        .or(state.config.dynu_domains.first())
-        .or(state.config.custom_domains.first())
-        .map(|s| s.as_str())
-        .unwrap_or("amardns.local");
-
-    format!(
-        "── [ TLS CERTIFICATE STATUS ] ──────────────────────────────────\nPrimary Domain: {}\nProvider:       Let's Encrypt ACME v2 (DNS-01 / HTTP-01)\nStatus:         Valid & Active (Auto-renewal armed)",
-        domain
-    )
+    let domains = state.config.custom_domains.join(", ");
+    let source = match state.config.get_effective_tls_paths() {
+        Some((cert_path, _)) => format!("PEM file: {cert_path}"),
+        None => "No PEM certificate configured".into(),
+    };
+    format!("Configured hostnames: {domains}\nLocal certificate source: {source}")
 }
 
 fn cmd_logs(state: &AppState, args: &[&str]) -> String {
@@ -1828,20 +1820,14 @@ mod tests {
             upstream_cron: "*/30 * * * *".into(),
             upstream_tz: "UTC".into(),
             safe_browsing_keys: vec![],
-            desec_domains: vec!["test.desec.io".into()],
-            duckdns_domains: vec![],
-            dynu_domains: vec![],
+
             custom_domains: vec![],
             platform_domain: true,
             shield_fly_dev: false,
             tls_cert_path: None,
             tls_key_path: None,
             tls_enabled: false,
-            desec_token: None,
-            duckdns_token: None,
-            dynu_api_key: None,
-            zerossl_api_key: None,
-            acme_enabled: false,
+
             plain53_enabled: false,
             plain53_host: "127.0.0.1".into(),
             plain53_udp_host: "127.0.0.1".into(),

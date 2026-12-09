@@ -179,13 +179,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/cache/stats/{key}", get(cache_stats_key))
         .route("/api/ttl/volatile", get(volatile_domains_handler))
         .route("/api/ttl/volatile/{key}", get(volatile_domains_key))
-        // Peer TLS Bundle Sync & ACME Coordination Lock
-        .route("/internal/tls/bundle", get(get_tls_bundle))
-        .route("/internal/tls/bundle/{key}", get(get_tls_bundle_key))
-        .route("/internal/acme/lock", post(acquire_acme_lock))
-        .route("/internal/acme/lock/{key}", post(acquire_acme_lock_key))
-        .route("/internal/acme/unlock", post(release_acme_lock))
-        .route("/internal/acme/unlock/{key}", post(release_acme_lock_key))
         // Self-Update & Rollback
         .route("/api/system/update", post(self_update_handler))
         .route("/api/system/update/", post(self_update_handler))
@@ -764,7 +757,7 @@ pub async fn handle_set_dns_mode(
                 .into_response();
         }
     };
-    let is_private = clean_mode == "private" || clean_mode == "strict";
+    let is_private = clean_mode == "private";
     state.is_private_mode.store(is_private, Ordering::Relaxed);
     state.log_action("dns_mode_changed", &clean_mode);
     Json(serde_json::json!({ "ok": true, "dnsMode": clean_mode })).into_response()
@@ -1008,7 +1001,7 @@ pub async fn handle_nuclear_wipe(
             let master_key = state.config.dns_master_key.clone();
             tokio::spawn(async move {
                 let peer_host = format!("http://{}.internal:{}/api/nuclear-wipe", app_name, port);
-                let client = reqwest::Client::builder()
+                let client = crate::http_client::builder()
                     .timeout(std::time::Duration::from_secs(5))
                     .build()
                     .unwrap_or_default();
@@ -1537,182 +1530,6 @@ pub async fn volatile_domains_key(
     .into_response()
 }
 
-// ── Peer TLS Sync ────────────────────────────────────────────────────────────
-
-pub async fn get_tls_bundle(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let auth = check_auth(&state, None, &headers, "/internal/tls/bundle");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_tls_bundle(&state)
-}
-
-pub async fn get_tls_bundle_key(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let auth = check_auth(&state, Some(&key), &headers, "/internal/tls/bundle");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_tls_bundle(&state)
-}
-
-fn handle_tls_bundle(state: &Arc<AppState>) -> Response {
-    if let Some((cert_path, key_path)) = state.config.get_effective_tls_paths() {
-        if let (Ok(cert_pem), Ok(key_pem)) = (
-            std::fs::read_to_string(&cert_path),
-            std::fs::read_to_string(&key_path),
-        ) {
-            if let Some(days) = crate::server::acme::get_cert_days_remaining(&cert_path) {
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "cert_pem": cert_pem,
-                    "key_pem": key_pem,
-                    "days_remaining": days,
-                }))
-                .into_response();
-            }
-        }
-    }
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "ok": false, "error": "No valid TLS certificate found" })),
-    )
-        .into_response()
-}
-
-// ── Peer ACME Coordination Lock ──────────────────────────────────────────────
-
-pub async fn acquire_acme_lock(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let auth = check_auth(&state, None, &headers, "/internal/acme/lock");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_acquire_lock(&state, body)
-}
-
-pub async fn acquire_acme_lock_key(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let auth = check_auth(&state, Some(&key), &headers, "/internal/acme/lock");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_acquire_lock(&state, body)
-}
-
-fn handle_acquire_lock(state: &Arc<AppState>, body: serde_json::Value) -> Response {
-    let machine_id = body["machine_id"].as_str().unwrap_or("unknown").to_string();
-    let ttl_secs = body["ttl_secs"].as_u64().unwrap_or(600);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let mut lock = state.acme_lock.lock();
-    if let Some((ref holder, expiry)) = *lock {
-        if expiry > now && holder != &machine_id {
-            // Deterministic tie-breaking: allow lower machine_id to preempt to prevent dual-boot deadlock
-            if machine_id < *holder {
-                *lock = Some((machine_id.clone(), now + ttl_secs));
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "granted": true,
-                    "holder": machine_id,
-                    "expires_in_secs": ttl_secs
-                }))
-                .into_response();
-            } else {
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "granted": false,
-                    "holder": holder,
-                    "expires_in_secs": expiry.saturating_sub(now)
-                }))
-                .into_response();
-            }
-        }
-    }
-
-    *lock = Some((machine_id.clone(), now + ttl_secs));
-    Json(serde_json::json!({
-        "ok": true,
-        "granted": true,
-        "holder": machine_id,
-        "ttl_secs": ttl_secs
-    }))
-    .into_response()
-}
-
-pub async fn release_acme_lock(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let auth = check_auth(&state, None, &headers, "/internal/acme/unlock");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_release_lock(&state, body)
-}
-
-pub async fn release_acme_lock_key(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let auth = check_auth(&state, Some(&key), &headers, "/internal/acme/unlock");
-    if !auth.is_admin() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key required" })),
-        )
-            .into_response();
-    }
-    handle_release_lock(&state, body)
-}
-
-fn handle_release_lock(state: &Arc<AppState>, body: serde_json::Value) -> Response {
-    let machine_id = body["machine_id"].as_str().unwrap_or("unknown");
-    let mut lock = state.acme_lock.lock();
-    if let Some((ref holder, _)) = *lock {
-        if holder == machine_id {
-            *lock = None;
-        }
-    }
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
 // ── In-Dashboard Self-Update & Rollback ──────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Deserialize, Default)]
@@ -1797,7 +1614,7 @@ async fn handle_self_update_check(
             .into_response();
     }
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::http_client::builder()
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -2587,7 +2404,7 @@ fn format_relative_time_str(rfc3339_str: &str) -> String {
 }
 
 pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -2687,7 +2504,7 @@ pub fn verify_release_signature(
         let trimmed = s.trim();
         if let Ok(b) = crate::dns::dnssec::hex_decode(trimmed) {
             b
-        } else if let Ok(b) = crate::server::acme::b64url_decode(trimmed) {
+        } else if let Ok(b) = crate::server::base64::b64url_decode(trimmed) {
             b
         } else {
             return Err(
@@ -2733,7 +2550,7 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         );
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent("AmarDNS")
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -2894,60 +2711,23 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         actual_sha
     );
 
-    // MANDATORY Ed25519 Cryptographic Signature Verification (Pre-execution gate)
-    let expected_sig_name = if is_arm64 {
-        "amardns-arm64.sig"
-    } else {
-        "amardns.sig"
-    };
-    let sig_asset = assets.iter().find(|a| {
-        let n = a["name"].as_str().unwrap_or("");
-        n == expected_sig_name
-            || n == "amardns.sig"
-            || n.ends_with(".sig")
-            || n.ends_with(".minisig")
-    });
-
-    let bypass_sig = std::env::var("DISABLE_OTA_SIGNATURE_CHECK")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    let require_sig = std::env::var("REQUIRE_OTA_SIGNATURE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    if !bypass_sig {
-        if let Some(sig_asset) = sig_asset {
-            let sig_url = sig_asset["browser_download_url"]
-                .as_str()
-                .ok_or_else(|| "Missing download URL for signature asset".to_string())?;
-            let sig_res = client
-                .get(sig_url)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to download Ed25519 signature: {}", e))?;
-            let sig_raw = sig_res
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read Ed25519 signature: {}", e))?;
-
-            verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
-            tracing::info!("[update] Cryptographic Ed25519 signature verified successfully.");
-        } else if require_sig {
-            return Err(
-                "Security violation: Release has no published Ed25519 signature asset (.sig). Update refused."
-                    .to_string(),
-            );
-        } else {
-            tracing::info!(
-                "[update] Release has no published Ed25519 signature asset (.sig). Proceeding with cryptographically verified SHA256 checksum."
-            );
-        }
-    } else {
-        tracing::warn!(
-            "[update] WARNING: Ed25519 release signature check bypassed by environment flag."
-        );
-    }
+    let expected_sig_name = if is_arm64 { "amardns-arm64.sig" } else { "amardns.sig" };
+    let sig_url = assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(expected_sig_name))
+        .and_then(|asset| asset["browser_download_url"].as_str())
+        .ok_or_else(|| format!("Update refused: release is missing {expected_sig_name}"))?;
+    let sig_raw = client
+        .get(sig_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("Failed to download release signature: {error}"))?
+        .bytes()
+        .await
+        .map_err(|error| format!("Failed to read release signature: {error}"))?;
+    verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
+    tracing::info!("[update] Ed25519 release signature verified");
 
     let (target_bin, tmp_bin, backup_bin) = {
         let root_writable = std::fs::OpenOptions::new()
@@ -3023,14 +2803,9 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         tracing::info!("[update] Backed up current binary to {}", backup_bin);
     }
 
-    let _ = std::fs::rename(tmp_bin, target_bin).or_else(|_| {
-        std::fs::copy(tmp_bin, target_bin)?;
-        std::fs::remove_file(tmp_bin)
-    });
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755));
+    if let Err(error) = std::fs::rename(tmp_bin, target_bin) {
+        let _ = std::fs::remove_file(tmp_bin);
+        return Err(format!("Failed to atomically install binary to {target_bin}: {error}"));
     }
 
     // If installed to /amardns and persistent /data volume exists, mirror to /data/amardns for persistence

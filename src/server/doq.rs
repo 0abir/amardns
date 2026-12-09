@@ -144,44 +144,15 @@ pub async fn start_doq_server(
 /// Handles a single established QUIC connection for DoQ.
 async fn handle_doq_connection(state: Arc<AppState>, conn: quinn::Connection) {
     let client_ip = conn.remote_address().ip();
-    let is_private = state
-        .is_private_mode
-        .load(std::sync::atomic::Ordering::Relaxed);
-
     // Extract SNI from Quinn QUIC handshake
     let sni = conn
         .handshake_data()
         .and_then(|any| any.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|hd| hd.server_name);
 
-    let dev_tag = if is_private {
-        match sni
-            .as_deref()
-            .and_then(crate::security::auth::parse_friendly_device_slug)
-        {
-            Some(slug) => {
-                debug!(
-                    "[doq] Authenticated private device slug '{}' via SNI {:?}",
-                    slug, sni
-                );
-                Some(slug)
-            }
-            None => {
-                warn!(
-                    "[doq] Unauthorized DoQ connection from {}: Private mode requires a friendly device slug SNI (e.g. love8.dns.example.com), got {:?}",
-                    client_ip, sni
-                );
-                conn.close(
-                    0x01u32.into(),
-                    b"Private DoQ requires friendly device slug SNI (e.g. love8.dns.example.com)",
-                );
-                return;
-            }
-        }
-    } else {
-        sni.as_deref()
-            .and_then(crate::security::auth::parse_friendly_device_slug)
-    };
+    let dev_tag = sni
+        .as_deref()
+        .and_then(crate::security::auth::parse_friendly_device_slug);
 
     // Connection-level rate limit check with device identity
     if !state.check_rate_limit(client_ip, dev_tag.as_deref()) {

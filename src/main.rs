@@ -8,6 +8,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod config;
 mod dns;
+mod http_client;
 mod security;
 mod server;
 mod state;
@@ -275,7 +276,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .with(crate::telemetry::machine_logs::DashboardLogLayer)
         .init();
 
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    crate::http_client::install_tls_provider();
 
     info!("Starting AmarDNS v1.0 (Rust Zero-GC High-Performance Edition)...");
 
@@ -380,7 +381,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cron_expr = config.upstream_cron.clone();
     let cron_tz = config.upstream_tz.clone();
     let cron_stamp = cron_stamp_path(&config.db_path);
-    let cron_ddns_cfg = config.clone();
     tokio::spawn(async move {
         // Resolve timezone offset at startup using the full IANA tz database
         // (chrono-tz) with correct DST handling. Falls back to UTC on error.
@@ -425,12 +425,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         info!(
-                            "[cron] Running threat feed, IANA root anchors, DDNS IP sync, and upstream ranker sync (wall-clock cron)..."
+                            "[cron] Running threat feed, IANA root anchors, and upstream ranker sync (wall-clock cron)..."
                         );
                         write_cron_stamp(&cron_stamp);
                         cron_state.trigger_background_feed_sync();
                         cron_state.sync_dnssec_root_anchors().await;
-                        server::ddns::sync_all_ddns_records(&cron_ddns_cfg).await;
                         let _ = cron_state.upstreams.sync_and_rank().await;
                         tokio::time::sleep(std::time::Duration::from_secs(61)).await;
                     } else {
@@ -444,12 +443,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
                         info!(
-                            "[cron] Running threat feed, IANA root anchors, DDNS IP sync, and upstream ranker sync (wall-clock cron)..."
+                            "[cron] Running threat feed, IANA root anchors, and upstream ranker sync (wall-clock cron)..."
                         );
                         write_cron_stamp(&cron_stamp);
                         cron_state.trigger_background_feed_sync();
                         cron_state.sync_dnssec_root_anchors().await;
-                        server::ddns::sync_all_ddns_records(&cron_ddns_cfg).await;
                         let _ = cron_state.upstreams.sync_and_rank().await;
                         // Guard sleep: move past the firing minute.
                         tokio::time::sleep(std::time::Duration::from_secs(61)).await;
@@ -466,11 +464,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 loop {
                     interval.tick().await;
                     info!(
-                        "[cron] Running daily threat feed, IANA root anchors, DDNS IP sync, and upstream ranker sync (fallback 24 h)..."
+                        "[cron] Running daily threat feed, IANA root anchors, and upstream ranker sync (fallback 24 h)..."
                     );
                     cron_state.trigger_background_feed_sync();
                     cron_state.sync_dnssec_root_anchors().await;
-                    server::ddns::sync_all_ddns_records(&cron_ddns_cfg).await;
                     let _ = cron_state.upstreams.sync_and_rank().await;
                 }
             }
@@ -582,8 +579,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     //   maximizing cache hits and eliminating upstream latency.
     // - Yellow Zone (>= 70% of TOTAL_MEM_CAP): Proactively evicts expired/idle cache entries and
     //   prunes stale rate-limiter buckets and returns freed pages via malloc_trim.
-    // - Red Zone (>= 87.5% of TOTAL_MEM_CAP): Emergency cache shedding to guarantee the TOTAL_MEM_CAP hard ceiling
-    //   is never breached, resetting RSS down to ~BASE_MEM immediately.
+    // - Red Zone (>= 87.5% of TOTAL_MEM_CAP): Shed caches under memory pressure.
+    //   Use a container or VM memory limit when a hard ceiling is required.
     let mem_gov_state = state.clone();
     let total_cap = config.total_mem_cap;
     let red_zone = (total_cap * 0.875 * 10.0).round() / 10.0;
@@ -615,7 +612,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::telemetry::metrics::trim_process_memory();
                 let post_rss = crate::telemetry::metrics::get_governor_rss_mb();
                 tracing::info!(
-                    "[mem-governor] Emergency shedding complete. RSS dropped to {:.1} MB. {:.1} MB ceiling preserved.",
+                    "[mem-governor] Emergency shedding complete. Accounted memory is {:.1} MiB (target {:.1} MiB).",
                     post_rss,
                     total_cap
                 );
@@ -641,22 +638,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 6g. Automated Dynamic DNS (DDNS) IP Synchronizer
-    // Automatically discovers the app's public Anycast IPv4 and IPv6 addresses
-    // and synchronizes DNS A & AAAA records across deSEC, DuckDNS, and Dynu.
-    if config.desec_token.is_some()
-        || config.duckdns_token.is_some()
-        || config.dynu_api_key.is_some()
-    {
-        let startup_ddns_cfg = config.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            info!("[boot] Running automated DDNS IP synchronization for custom domains...");
-            server::ddns::sync_all_ddns_records(&startup_ddns_cfg).await;
-        });
-    }
-
-    // 6h. Initialize Hot-Reloadable Dynamic TLS Resolver for DoT
+    // 6g. Initialize the TLS certificate resolver
     // Seed /data/cert.pem and /data/key.pem from embedded /certs image bundle on fresh volume boot
     let seed_cert = std::path::Path::new("/certs/cert.pem");
     let seed_key = std::path::Path::new("/certs/key.pem");
@@ -702,61 +684,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // 6i. Automated ACME DNS-01 Provisioning & Renewal Supervisor
-    if config.acme_enabled {
-        let (cert_dest, key_dest) =
-            if let (Some(c), Some(k)) = (&config.tls_cert_path, &config.tls_key_path) {
-                (c.clone(), k.clone())
-            } else if std::path::Path::new("/data").exists() {
-                ("/data/cert.pem".to_string(), "/data/key.pem".to_string())
-            } else {
-                ("cert.pem".to_string(), "key.pem".to_string())
-            };
-
-        let acme_domains = config.custom_domains.clone();
-
-        info!(
-            "[boot] Spawning ACME DNS-01 supervisor for domains: {:?}",
-            acme_domains
-        );
-        let acme_cfg = server::acme::AcmeConfig {
-            zerossl_api_key: config.zerossl_api_key.clone(),
-            desec_token: config.desec_token.clone(),
-            duckdns_token: config.duckdns_token.clone(),
-            dynu_api_key: config.dynu_api_key.clone(),
-            desec_domains: config.desec_domains.clone(),
-            duckdns_domains: config.duckdns_domains.clone(),
-            dynu_domains: config.dynu_domains.clone(),
-            domains: acme_domains,
-            cert_path: cert_dest,
-            key_path: key_dest,
-            cert_resolver: Some(cert_resolver.clone()),
-        };
-        server::acme::spawn_acme_supervisor(
-            acme_cfg.clone(),
-            Some(config.dns_master_key.clone()),
-            Some(state.clone()),
-        );
-
-        // If node started without a genuine certificate, spawn an immediate background peer sync poller
-        if config.get_effective_tls_paths().is_none() {
-            let bg_acme_cfg = acme_cfg;
-            let bg_master_key = config.dns_master_key.clone();
-            tokio::spawn(async move {
-                for _ in 0..120 {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    if server::acme::try_sync_from_peer(&bg_acme_cfg, Some(&bg_master_key)).await {
-                        info!(
-                            "[boot-peer-sync] Genuine TLS certificate synced from peer and hot-reloaded into memory."
-                        );
-                        break;
-                    }
-                }
-            });
-        }
-    }
-
-    // 7. Dynamic Hot-Reloadable TLS configuration for DoH (HTTPS / HTTP2 / HTTP1.1)
+    // 7. TLS configuration for DoH (HTTPS / HTTP2 / HTTP1.1)
     let doh_tls_config = if config.is_tls_enabled() {
         match server::tls::create_dynamic_doh_server_config(cert_resolver.clone()) {
             Ok(cfg) => {
@@ -772,12 +700,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // 7b. Dynamic Hot-Reloadable TLS configuration for DoT (DNS-over-TLS)
+    // 7b. TLS configuration for DoT (DNS-over-TLS)
     let dot_tls_config = if config.is_tls_enabled() {
         match server::tls::create_dynamic_dot_server_config(cert_resolver.clone()) {
             Ok(cfg) => {
                 info!(
-                    "[dot] Native TLS termination enabled with dynamic hot-reloadable certificate resolver (ALPN: dot)"
+                    "[dot] Native TLS termination enabled (ALPN: dot)"
                 );
                 Some(cfg)
             }
@@ -790,11 +718,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // 7c. Dynamic Hot-Reloadable TLS configuration for DoQ (DNS-over-QUIC, RFC 9250)
+    // 7c. TLS configuration for DoQ (DNS-over-QUIC, RFC 9250)
     let doq_tls_config = server::tls::create_dynamic_doq_server_config(cert_resolver.clone())
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
 
-    // 7d. Dynamic Hot-Reloadable TLS configuration for DoH3 (DNS-over-HTTP/3, RFC 9114)
+    // 7d. TLS configuration for DoH3 (DNS-over-HTTP/3, RFC 9114)
     let doh3_tls_config = server::tls::create_dynamic_doh3_server_config(cert_resolver.clone())
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
 

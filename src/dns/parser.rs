@@ -259,6 +259,13 @@ pub fn build_blocked_response(query_buf: &[u8], is_nxdomain: bool) -> Vec<u8> {
     resp
 }
 
+/// Builds an empty DNS response with the REFUSED response code.
+pub(crate) fn build_refused_response(query_buf: &[u8]) -> Vec<u8> {
+    let mut response = build_blocked_response(query_buf, false);
+    response[3] = (response[3] & 0xf0) | 5;
+    response
+}
+
 /// Synthesizes an authoritative NULL IP sinkhole DNS response (0.0.0.0 for A, :: for AAAA, or NODATA).
 /// Sets RCODE = 0 (NOERROR), AA = 1 (Authoritative), and TTL = 1s.
 /// This prevents operating systems (Windows, macOS, Android, iOS) from falling back to
@@ -621,10 +628,7 @@ pub fn is_rebind_ipv6(ip: &Ipv6Addr) -> bool {
         }
     }
     // NAT64 Local Translation Prefix (64:ff9b:1::/48, RFC 8215)
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-        return true;
-    }
-    false
+    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001
 }
 
 /// Checks if a domain is explicitly intended for local / internal private resolution.

@@ -24,7 +24,7 @@ Powered by modern async infrastructure:
 - **Quinn 0.11 & h3 0.0.8** pure Rust QUIC and HTTP/3 transport engine with zero head-of-line blocking.
 - **Axum 0.8** high-performance HTTP/1.1 & HTTP/2 engine with zero-copy stream processing.
 - **Rustls 0.23** memory-safe edge TLS termination with ALPN and PROXY protocol v2 support.
-- **rcgen 0.14** automated X.509 certificate generation and CSR serialization.
+- **rcgen 0.14** self-signed X.509 certificate generation for local TLS.
 - **Zstandard (zstd) 0.14** level-1 wireformat compression cache for instant (~1µs) decompression.
 - **Tokio 1.39** multi-threaded asynchronous runtime.
 
@@ -45,7 +45,7 @@ AmarDNS is deployed across Anycast edge nodes with low-latency DNS resolution an
 | **Edge Dashboard & Console** | `https://<your-domain>/` or `/{key}` | `443/tcp` | Live telemetry matrix, neural brain inspector, threat feeds |
 | **Public Setup Docs** | `https://<your-domain>/help` or `/docs` | `443/tcp` | Client configuration guide for Windows, macOS, Linux, iOS, Android |
 | **Security Architecture** | `https://<your-domain>/security` | `443/tcp` | DNSSEC, hole-punching, rate limiter, and memory governor details |
-| **Privacy Policy & Terms** | `https://<your-domain>/privacy`, `/terms`| `443/tcp` | Zero-logging policy, RFC 7871 ECS stripping, and service terms |
+| **Privacy Policy & Terms** | `https://<your-domain>/privacy`, `/terms`| `443/tcp` | DNS data handling, RFC 7871 ECS stripping, and service terms |
 | **Crawler & Sitemap Index** | `https://<your-domain>/robots.txt`, `/sitemap.xml` | `443/tcp` | RFC-compliant web crawlers, search indexers, and automated sitemap |
 | **PWA Web Manifest** | `https://<your-domain>/manifest.json` | `443/tcp` | Progressive Web App standalone metadata and icons |
 
@@ -126,7 +126,7 @@ Incoming Query (DoH / DoH3 / DoQ / DoT / Plain 53)
 - **Kirsch-Mitzenmacher Double-Hashing**: Dual independent 64-bit mixers (FNV-1a prime mixer + Wyhash rotated multiplier) finished with SplitMix64 and odd coprime stepping (`h2 | 1`).
 - **Power-of-Two Masking**: Bitset dimensions are constrained to $2^B$, replacing CPU division (`%`) with single-cycle bitwise masking (`&`).
 - **Response Compression Cache (Zstd level-1)**: Compresses multi-record answers using `zstd 0.14` level-1, reducing RAM consumption by 40-60% while decompressing in ~1µs with capacity for **150,000 cached wire records**.
-- **Deterministic Memory Governor & Accounting**: Operates with a **40 MB base memory** allocation and an enforced **200 MB hard ceiling**. Proactive eviction triggers at 140 MB, and emergency cache shedding executes at 175 MB. Total memory reported in telemetry represents actual process footprint (`base memory + RSS`).
+- **Memory governor**. Samples process RSS every five seconds and adds a configurable 40 MiB baseline by default. At 70% of the configured target it runs maintenance, and at 87.5% it sheds caches. Set a separate container or VM limit to enforce a hard ceiling.
 - **Minimal Container Footprint**: Compiles to a static musl binary housed in a **Docker Scratch container (< 15 MB)**.
 
 ### 3. Strict Hole-Punching Rule Hierarchy
@@ -178,10 +178,10 @@ Incoming Query (DoH / DoH3 / DoQ / DoT / Plain 53)
 ### 9. Over-The-Air (OTA) Binary Updates & Self-Healing Watchdog
 - **Standardized Binary Path**: The active running AmarDNS engine is always located at `/amardns`.
 - **Automated Fallback Architecture**: Before applying an update, the current binary is automatically backed up to `/amardns.bak`. When a rollback or fallback is requested, `/amardns` is safely rotated to `/amardns-<version_number>` and `/amardns.bak` is restored to `/amardns`.
-- **Zero-Redeploy Hot Updates**: Administrators can trigger `/api/system/update`, click "Update Binary Now" in the dashboard, or run `update apply` in the console. The daemon downloads the multi-arch static binary, verifies SHA256 checksum and pre-flight `--verify`, and restarts seamlessly via in-place `execve` kernel process replacement in under 2 seconds.
+- **Signed binary updates**. The in-place updater requires an architecture-specific Ed25519 signature and a SHA-256 checksum. The container image disables in-place updates by default. Roll out a new image to upgrade a container.
 - **Safety Watchdog & Instant Auto-Recovery**: If `/amardns` is accidentally removed or corrupted, the built-in watchdog immediately intercepts the event, restores the software from the newest local archive (`/amardns-*`) or `/amardns.bak`, and triggers a fresh restart via `execve`.
 - **Software Lifecycle Management**: Full control from the interactive console (`software list`, `software remove <file>`, `software fallback`, `software prune`, `rm <file>`) and REST APIs (`/api/system/software`, `/api/system/software/remove`, `/api/system/software/prune`).
-- **Strict Secret Separation**: The released static binary contains zero embedded secrets. All secrets (`DNS_MASTER_KEY`, `DESEC_TOKEN`, etc.) are inherited dynamically from the environment.
+- **Runtime Secrets**. Set `DNS_MASTER_KEY` and other credentials through the container environment.
 
 ---
 
@@ -278,117 +278,34 @@ All settings are configured via environment variables matching `src/config.rs`:
 | `LOG_LEVEL` | `info` | Logging verbosity (`error`, `warn`, `info`, `debug`, `trace`). |
 | `DNS_MASTER_KEY` | *(empty)* | Master administrative API key for authentication and management. |
 | `DNS_TOKEN_SECRET` | *(empty)* | 64-character secret for HMAC-signed view-only tokens. |
-| `DNS_ACCESS_MODE` | `public` | Access policy: `public` (open resolver) or `private` (key/token enforced). |
-| `DNSSEC_ENABLED` | `true` | Enables RFC 4034/4035/5155 cryptographic DNSSEC validation. |
+| `DNS_ACCESS_MODE` | `public` | Access policy: `public` (open resolver) or `private` (key or token required for DoH and DoH3, raw DNS transports return REFUSED). |
 | `PLATFORM_DOMAIN` | `true` | Controls access via platform domain (`*.fly.dev`). Set `false` to restrict to custom domains only. Overridden to `true` if no custom domains are defined. |
-| `DESEC_DOMAIN` | *(empty)* | Optional deSEC domain name(s), comma-separated (e.g. `your-app.dedyn.io`). |
-| `DUCKDNS_DOMAIN` | *(empty)* | Optional DuckDNS domain name(s), comma-separated (e.g. `your-app.duckdns.org`). |
-| `DYNU_DOMAIN` | *(empty)* | Optional Dynu domain name(s), comma-separated (e.g. `your-app.ddnsfree.com`). |
-| `CUSTOM_DOMAINS` | *(empty)* | Additional custom domain name(s), comma-separated. |
+| `CUSTOM_DOMAINS` | *(empty)* | Allowed custom hostnames, comma-separated (for example, `dns.example.com`). |
 | `SAFE_BROWSING_KEYS` | *(empty)* | Optional comma-separated Google Safe Browsing v4 API keys. |
-| `DESEC_TOKEN` | *(empty)* | Optional deSEC API token for automated ACME DNS-01 challenges. |
-| `DUCKDNS_TOKEN` | *(empty)* | Optional DuckDNS API token for automated ACME DNS-01 challenges. |
-| `DYNU_API_KEY` | *(empty)* | Optional Dynu API key for automated ACME DNS-01 challenges (`*.dynu.net`, `*.ddnsfree.com`, etc.). |
-| `ZEROSSL_API_KEY` | *(empty)* | Optional ZeroSSL API key for automated ACME EAB certificate provisioning. |
 | `UPSTREAM_CRON` | `0 0 * * *` | Cron expression for background threat feed sync and ranking. |
 | `UPSTREAM_TZ` | `Asia/Dhaka` | IANA timezone for scheduled maintenance tasks. |
+| `TLS_ENABLED` | `false` | Enable native TLS for the TCP DoH and DoT listeners. |
 | `TLS_CERT_PATH` | *(empty)* | Optional path to custom TLS certificate file (X.509 PEM). |
 | `TLS_KEY_PATH` | *(empty)* | Optional path to custom TLS private key file (PKCS#8 PEM). |
 
 ---
 
-## Dynamic DNS (DDNS) & ACME TLS Automation
+## Custom subdomain on Fly.io
 
-AmarDNS features built-in, autonomous Dynamic DNS (DDNS) and ACME DNS-01 certificate automation. It automatically discovers the app's public Anycast IPv4 and IPv6 addresses, updates DNS records across all configured providers, and provisions unified multi-SAN SSL/TLS certificates with zero manual intervention.
+1. Register the subdomain with your Fly app. Replace `dns.example.com` and `amardns` with your hostname and app name.
 
-### Supported DDNS Providers & Configuration
+   ```sh
+   fly certs add dns.example.com -a amardns
+   fly certs setup dns.example.com -a amardns
+   ```
 
-| Provider | Supported Suffixes | Domain Variable | Auth Token Variable | Features |
-| :--- | :--- | :--- | :--- | :--- |
-| **deSEC** | `*.dedyn.io` or custom deSEC domains | `DESEC_DOMAIN` | `DESEC_TOKEN` | Automated `A` & `AAAA` IP sync + ACME DNS-01 challenge TXT records |
-| **DuckDNS** | `*.duckdns.org` | `DUCKDNS_DOMAIN` | `DUCKDNS_TOKEN` | Automated `A` & `AAAA` IP sync + ACME DNS-01 challenge TXT records |
-| **Dynu** | `*.dynu.net`, `*.ddnsfree.com`, `*.freeddns.org`, `*.mywire.org`, etc. | `DYNU_DOMAIN` | `DYNU_API_KEY` | Automated `A` & `AAAA` IP sync via REST API v2 + ACME DNS-01 challenge TXT records |
+2. At your DNS provider, add the CNAME shown by Fly for your subdomain, or use the A and AAAA records Fly lists. Add any verification record Fly requests. Check issuance with `fly certs check dns.example.com -a amardns`. [Fly.io custom domain guide](https://docs.fly.io/networking/custom-domain)
+3. Set `CUSTOM_DOMAINS=dns.example.com` in the AmarDNS environment. To disable HTTP access via `*.fly.dev`, also set `PLATFORM_DOMAIN=false`.
+4. For DoH, configure Fly Proxy to terminate HTTPS on TCP 443 and forward HTTP to AmarDNS on its configured `PORT` with `HOST=0.0.0.0` and `TLS_ENABLED=false`. Fly provisions and renews the public certificate. Use `https://dns.example.com/dns-query` in your client. [Fly.io public services](https://docs.fly.io/networking/services)
 
-#### Configuration Example (`.env` / container environment):
-```toml
-# Platform Domain Access Policy:
-  # Set to "false" to restrict access exclusively to your custom domains below.
-  # If no custom domains are defined, this automatically defaults/overrides to "true".
-  PLATFORM_DOMAIN = "false"
+Android Private DNS uses DoT on TCP 853. Fly Proxy can terminate TLS for a TCP service using its `tls` handler with `tls_options.alpn = ["dot"]`, forwarding the raw DNS stream to `DOT_PORT` with `TLS_ENABLED=false`. For TCP passthrough, configure AmarDNS with `TLS_ENABLED=true` and mount your own trusted PEM certificate and key with `TLS_CERT_PATH` and `TLS_KEY_PATH`. [Fly.io public services](https://docs.fly.io/networking/services)
 
-  # Domain Configurations (supports single or comma-separated multiple domains)
-  DESEC_DOMAIN = "your-app.dedyn.io"
-  DUCKDNS_DOMAIN = "your-app.duckdns.org"
-  DYNU_DOMAIN = "your-app.ddnsfree.com"
-
-  # API Credentials for Automated DDNS & ACME DNS-01
-  DESEC_TOKEN = "your_desec_api_token"
-  DUCKDNS_TOKEN = "your_duckdns_token"
-  DYNU_API_KEY = "your_dynu_api_key"
-
-  # Certificate Authority (Optional: uses ZeroSSL when set, Let's Encrypt when omitted)
-  ZEROSSL_API_KEY = "your_zerossl_api_key"
-
-  # Persistent Storage Paths for NVMe Mount
-  TLS_CERT_PATH = "/data/cert.pem"
-  TLS_KEY_PATH = "/data/key.pem"
-```
-
-### Automated DDNS IP Synchronization
-
-Whenever AmarDNS boots (and automatically on every daily cron run at 00:00 UTC):
-1. **Public IP Discovery**: Resolves the application Anycast hostname (`{app}.fly.dev`) using DoH to detect the active public IPv4 and IPv6 addresses with automatic fallback to public IP echo endpoints.
-2. **Provider Sync**:
-   - Updates deSEC `A` and `AAAA` records via `PATCH https://desec.io/api/v1/domains/{domain}/rrsets/`.
-   - Updates DuckDNS IPv4 and IPv6 via `https://www.duckdns.org/update`.
-   - Updates Dynu IPv4 and IPv6 via `POST https://api.dynu.com/v2/dns/{id}`.
-
-### Automated SSL/TLS Certificate Lifecycle & ZeroSSL Rotation
-
-AmarDNS manages the full lifecycle of your SSL/TLS certificates with zero downtime and zero server restarts:
-
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        AmarDNS Boot / Daily Cron                       │
-└───────────────────────────────────┬────────────────────────────────────┘
-                                    │
-                                    ▼
-       ┌─────────────────────────────────────────────────────────┐
-       │ Check Certificate on Disk (/data/cert.pem)              │
-       │  • Validate private key syntax                          │
-       │  • Verify all configured domains exist in cert's SANs   │
-       │  • Calculate remaining days until expiration            │
-       └────────────────────────────┬────────────────────────────┘
-                                    │
-           ┌────────────────────────┴────────────────────────┐
-           │                                                 │
-   Valid (>= 30 days) &                              Missing domain OR
-   All domains covered                               < 30 days remaining
-           │                                                 │
-           ▼                                                 ▼
-┌──────────────────────────────┐              ┌──────────────────────────────┐
-│  PRESERVE EXISTING CERT      │              │  RUN ACME DNS-01 ISSUANCE    │
-│  • Skip duplicate request    │              │  1. Create DNS-01 TXT record │
-│  • Hot-load in-memory        │              │  2. Verify propagation (DoH) │
-│  • Zero downtime / 0 restart │              │  3. Issue 90-day ZeroSSL/LE  │
-└──────────────────────────────┘              │  4. Save /data/cert.pem & key│
-                                              │  5. Dynamic in-memory reload │
-                                              │  6. Sync to replica nodes    │
-                                              └──────────────────────────────┘
-```
-
-#### How & When Certificates Are Rotated:
-1. **Rotation Threshold (When)**:
-   - ZeroSSL (and Let's Encrypt) certificates are issued with **90-day validity**.
-   - AmarDNS evaluates certificate health on every boot and every 24 hours.
-   - When **less than 30 days remaining** (around day 60 after issuance), or whenever a new domain is added to your configuration, the background supervisor automatically initiates certificate renewal.
-2. **Zero-Downtime Hot Reload (How)**:
-   - The ACME coordinator generates a fresh ECDSA P-256 key pair, publishes `_acme-challenge` TXT records to deSEC, DuckDNS, and Dynu, verifies propagation via DoH, and submits the finalized CSR to ZeroSSL.
-   - The renewed certificate chain is saved atomically to `/data/cert.pem` and `/data/key.pem`.
-   - The `DynamicCertResolver` immediately reloads the new certificate into active TLS and DoT listeners in RAM **with zero process restarts and zero dropped connections**.
-3. **Multi-Region Synchronization**:
-   - The primary region node (`sin`) acts as the ACME leader.
-   - Secondary region replica nodes (e.g., `fra`) automatically sync the renewed certificate bundle from the leader over internal encrypted Anycast mesh (`http://sin.amardns.internal:443/internal/tls/bundle/{master_key}`) and update their local resolvers in-memory.
+Fly.io does not officially support passing QUIC through its UDP services. Use TCP DoH or DoT on Fly.io. Where you run AmarDNS with direct UDP access for DoQ or native DoH3, mount a trusted certificate and private key for the subdomain, arrange renewal externally, and restart AmarDNS after replacing the files. [Fly.io UDP and TCP guide](https://docs.fly.io/networking/udp-and-tcp)
 
 ---
 
@@ -480,8 +397,6 @@ All endpoints support authentication via `X-Master-Key` / `Authorization: Bearer
 | `/api/system/software`, `/api/system/software/{key}` | `GET` | View / Admin | List on-disk software binaries, versions, sizes, and relative age. |
 | `/api/system/software/remove`, `/api/system/software/remove/{key}` | `POST` | Admin | Remove binary archive or backup (watchdog auto-recovers `/amardns`). |
 | `/api/system/software/prune`, `/api/system/software/prune/{key}` | `POST` | Admin | Purge archived `/amardns-*` binaries to free storage. |
-| `/internal/tls/bundle/{key}` | `GET` | Admin | Peer Anycast replica TLS certificate bundle sync. |
-| `/internal/acme/lock/{key}`, `/internal/acme/unlock/{key}` | `POST` | Admin | Distributed ACME renewal coordination locks. |
 
 ---
 

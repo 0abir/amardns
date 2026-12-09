@@ -545,7 +545,7 @@ impl UpstreamPool {
     }
 
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(Duration::from_millis(3000))
             .pool_idle_timeout(Duration::from_secs(120))
             .pool_max_idle_per_host(64)
@@ -716,14 +716,8 @@ impl UpstreamPool {
                         .send()
                         .await;
 
-                    if let Ok(resp) = res {
-                        if resp.status().is_success() {
-                            if let Ok(bytes) = resp.bytes().await {
-                                if bytes.len() >= 12 {
-                                    resolved = Some(bytes.to_vec());
-                                }
-                            }
-                        }
+                    if let Ok(response) = res {
+                        resolved = read_dns_response(response).await;
                     }
 
                     // 2. Fallback to GET if POST failed
@@ -741,13 +735,7 @@ impl UpstreamPool {
                             .send()
                             .await
                         {
-                            if resp.status().is_success() {
-                                if let Ok(bytes) = resp.bytes().await {
-                                    if bytes.len() >= 12 {
-                                        resolved = Some(bytes.to_vec());
-                                    }
-                                }
-                            }
+                            resolved = read_dns_response(resp).await;
                         }
                     }
 
@@ -762,100 +750,52 @@ impl UpstreamPool {
                 }
             };
 
-            // Stage 1: Fire fastest resolver immediately
-            let fut1 = execute_query(first, wire.clone());
-            tokio::pin!(fut1);
+            let mut attempts = tokio::task::JoinSet::new();
+            let mut nodes = [Some(first), second, third].into_iter().flatten();
+            let first = nodes.next()?;
+            let first_query = execute_query(first, wire.clone());
+            attempts.spawn(async move { (false, first_query.await) });
 
-            let hedge_sleep_1 = tokio::time::sleep(std::time::Duration::from_millis(8));
-            tokio::pin!(hedge_sleep_1);
-
-            tokio::select! {
-                res1 = &mut fut1 => {
-                    if let Some(res) = res1 {
-                        return Some(res);
-                    }
+            let mut next_node = nodes.next();
+            let mut hedge_at = tokio::time::Instant::now() + Duration::from_millis(8);
+            loop {
+                if attempts.is_empty() && next_node.is_none() {
+                    return None;
                 }
-                _ = &mut hedge_sleep_1 => {}
-            }
-
-            let on_hedged = |r: Option<(Vec<u8>, String)>| {
-                if r.is_some() {
-                    self.hedged_wins.fetch_add(1, Ordering::Relaxed);
-                }
-                r
-            };
-
-            if let Some(sec) = second {
-                let fut2 = execute_query(sec, wire.clone());
-                tokio::pin!(fut2);
-
-                let hedge_sleep_2 = tokio::time::sleep(std::time::Duration::from_millis(12));
-                tokio::pin!(hedge_sleep_2);
-
                 tokio::select! {
-                    res1 = &mut fut1 => {
-                        if let Some(res) = res1 { return Some(res); }
-                    }
-                    res2 = &mut fut2 => {
-                        if let Some(res) = res2 { return on_hedged(Some(res)); }
-                    }
-                    _ = &mut hedge_sleep_2 => {}
-                }
-
-                if let Some(thd) = third {
-                    let fut3 = execute_query(thd, wire.clone());
-                    tokio::pin!(fut3);
-
-                    tokio::select! {
-                        res1 = &mut fut1 => {
-                            if let Some(res) = res1 { return Some(res); }
-                            tokio::select! {
-                                res2 = &mut fut2 => { if let Some(res) = res2 { return on_hedged(Some(res)); } on_hedged(fut3.await) }
-                                res3 = &mut fut3 => { if let Some(res) = res3 { return on_hedged(Some(res)); } on_hedged(fut2.await) }
+                    joined = attempts.join_next(), if !attempts.is_empty() => {
+                        if let Some(Ok((hedged, Some(answer)))) = joined {
+                            if hedged {
+                                self.hedged_wins.fetch_add(1, Ordering::Relaxed);
                             }
+                            return Some(answer);
                         }
-                        res2 = &mut fut2 => {
-                            if let Some(res) = res2 { return on_hedged(Some(res)); }
-                            tokio::select! {
-                                res1 = &mut fut1 => { if let Some(res) = res1 { return Some(res); } on_hedged(fut3.await) }
-                                res3 = &mut fut3 => { if let Some(res) = res3 { return on_hedged(Some(res)); } fut1.await }
-                            }
-                        }
-                        res3 = &mut fut3 => {
-                            if let Some(res) = res3 { return on_hedged(Some(res)); }
-                            tokio::select! {
-                                res1 = &mut fut1 => { if let Some(res) = res1 { return Some(res); } on_hedged(fut2.await) }
-                                res2 = &mut fut2 => { if let Some(res) = res2 { return on_hedged(Some(res)); } fut1.await }
-                            }
+                        if attempts.is_empty() {
+                            hedge_at = tokio::time::Instant::now();
                         }
                     }
-                } else {
-                    tokio::select! {
-                        res1 = &mut fut1 => {
-                            if let Some(res) = res1 { return Some(res); }
-                            on_hedged(fut2.await)
+                    _ = tokio::time::sleep_until(hedge_at), if next_node.is_some() => {
+                        if let Some(node) = next_node.take() {
+                            let query = execute_query(node, wire.clone());
+                            attempts.spawn(async move { (true, query.await) });
                         }
-                        res2 = &mut fut2 => {
-                            if let Some(res) = res2 { return on_hedged(Some(res)); }
-                            fut1.await
-                        }
+                        next_node = nodes.next();
+                        hedge_at = tokio::time::Instant::now() + Duration::from_millis(12);
                     }
                 }
-            } else {
-                fut1.await
             }
         }).await
     }
 
-    /// Autonomous IANA Root Server Hints Fallback (Zero-Upstream Recursion).
-    /// If all configured DoH/DoT resolvers fail or are unreachable, query IANA root servers directly.
+    /// Try IANA root servers for authoritative answers when the DoH upstreams fail.
+    /// Root referrals require iterative resolution and are discarded here.
     pub async fn resolve_root_hints(&self, query_wire: &[u8]) -> Option<(Vec<u8>, String)> {
         let wire = crate::dns::parser::ensure_edns0_do_bit(query_wire);
         let wire =
             crate::dns::parser::process_ecs_option(&wire, crate::dns::parser::EcsMode::Strip);
         let wire = crate::dns::parser::apply_dns0x20_randomization(&wire);
 
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = tokio::task::JoinSet::new();
         let rng = ring::rand::SystemRandom::new();
         for &hint in IANA_ROOT_HINTS.iter().take(3) {
             let wire_c = wire.clone();
@@ -864,7 +804,7 @@ impl UpstreamPool {
             if ring::rand::SecureRandom::fill(&rng, &mut rng_txid).is_err() {
                 continue;
             }
-            tasks.push(tokio::spawn(async move {
+            tasks.spawn(async move {
                 // RFC 5452: Source port randomization via ephemeral UDP socket binding
                 let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
                 if let Ok(addr) = hint_str.parse::<std::net::SocketAddr>() {
@@ -881,18 +821,18 @@ impl UpstreamPool {
                                 .await
                         {
                             // Strict RFC 5452 verification: 16-bit TxID must match outgoing random ID
-                            if len >= 12 && buf[0..2] == rng_txid {
+                            if len >= 12 && buf[0..2] == rng_txid && buf[2] & 0x86 == 0x84 {
                                 return Some((buf[..len].to_vec(), "Root".to_string()));
                             }
                         }
                     }
                 }
                 None
-            }));
+            });
         }
 
-        for t in tasks {
-            if let Ok(Some(res)) = t.await {
+        while let Some(completed) = tasks.join_next().await {
+            if let Ok(Some(res)) = completed {
                 return Some(res);
             }
         }
@@ -1435,15 +1375,14 @@ impl UpstreamPool {
             return self.resolve(query_wire).await;
         }
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, String)>(1);
+        let mut attempts = tokio::task::JoinSet::new();
         let client = self.client.clone();
         let wire_do = crate::dns::parser::ensure_edns0_do_bit(query_wire);
 
         for node in healthy_nodes {
-            let tx = tx.clone();
             let wire = wire_do.clone();
             let client = client.clone();
-            tokio::spawn(async move {
+            attempts.spawn(async move {
                 let start = Instant::now();
                 node.pulls.fetch_add(1, Ordering::Relaxed);
                 let res = client
@@ -1455,29 +1394,42 @@ impl UpstreamPool {
                     .send()
                     .await;
 
-                if let Ok(resp) = res {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if bytes.len() >= 12 {
-                                let lat = start.elapsed().as_millis() as u32;
-                                node.record_success(lat);
-                                let _ = tx.try_send((bytes.to_vec(), node.provider.clone()));
-                            }
-                        }
+                if let Ok(response) = res {
+                    if let Some(bytes) = read_dns_response(response).await {
+                        let latency = start.elapsed().as_millis() as u32;
+                        node.record_success(latency);
+                        return Some((bytes, node.provider.clone()));
                     }
                 }
-                // If failed, don't send — other spawns will win
+                None
             });
         }
-        drop(tx); // close sender side so recv terminates if all fail
-
-        // First response wins
-        let res = rx.recv().await;
-        if res.is_some() {
-            self.hedged_wins.fetch_add(1, Ordering::Relaxed);
+        while let Some(completed) = attempts.join_next().await {
+            if let Ok(Some(response)) = completed {
+                self.hedged_wins.fetch_add(1, Ordering::Relaxed);
+                return Some(response);
+            }
         }
-        res
+        None
     }
+}
+
+async fn read_dns_response(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
+    if !response.status().is_success()
+        || response.content_length().is_some_and(|len| len > MAX_DNS_MESSAGE as u64)
+    {
+        return None;
+    }
+
+    let mut wire = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_DNS_MESSAGE - wire.len() {
+            return None;
+        }
+        wire.extend_from_slice(&chunk);
+    }
+    (wire.len() >= 12).then_some(wire)
 }
 
 fn to_base64_url(input: &[u8]) -> String {

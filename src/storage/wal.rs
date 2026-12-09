@@ -146,7 +146,7 @@ impl WalStorage {
 
         loop {
             tokio::select! {
-                entry = rx.recv() => {
+                entry = rx.recv(), if batch.len() < 50 => {
                     match entry {
                         Some(e) => {
                             batch.push(e);

@@ -191,8 +191,6 @@ pub struct AppState {
     pub is_feed_syncing: AtomicBool,
     // Dynamic IANA Root Trust Anchor Store
     pub dnssec_anchors: crate::dns::dnssec::TrustAnchorStore,
-    // ACME Provisioning Distributed Lock: (holder_machine_id, expiry_time_unix_secs)
-    pub acme_lock: parking_lot::Mutex<Option<(String, u64)>>,
     // HMAC Token Revocation Store and Epoch
     pub token_revocation_epoch: AtomicU64,
     pub revoked_tokens: RwLock<HashSet<String>>,
@@ -341,8 +339,7 @@ impl AppState {
             },
             last_sse_broadcast_ms: AtomicU64::new(0),
             is_feed_syncing: AtomicBool::new(false),
-            dnssec_anchors: crate::dns::dnssec::TrustAnchorStore::new(),
-            acme_lock: parking_lot::Mutex::new(None),
+            dnssec_anchors: crate::dns::dnssec::TrustAnchorStore::global().clone(),
             token_revocation_epoch: AtomicU64::new(0),
             revoked_tokens: RwLock::new(HashSet::new()),
             shutdown_tx,
@@ -353,7 +350,7 @@ impl AppState {
 
     /// Asynchronously synchronizes the latest IANA Root Zone Trust Anchors from https://data.iana.org/root-anchors/root-anchors.xml
     pub async fn sync_dnssec_root_anchors(&self) {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
@@ -362,10 +359,9 @@ impl AppState {
         } else {
             "root-anchors.xml"
         };
-        let _ = self
-            .dnssec_anchors
-            .sync_from_iana(&client, Some(cache_path))
-            .await;
+        if let Err(error) = self.dnssec_anchors.sync_from_iana(&client, Some(cache_path)).await {
+            tracing::warn!("[dnssec] Retaining current trust anchors after refresh failed: {error}");
+        }
     }
 
     /// Triggers immediate graceful draining across all listeners, background workers, and SSE clients.
@@ -786,11 +782,7 @@ impl AppState {
         }
 
         let (score, _) = self.brain.evaluate_internal(&clean);
-        if score > 0.90 {
-            return true;
-        }
-
-        false
+        score > 0.90
     }
 
     pub fn is_exempt(&self, domain: &str) -> bool {
@@ -908,7 +900,7 @@ impl AppState {
         }
 
         if !remote_urls.is_empty() {
-            let client = reqwest::Client::builder()
+            let client = crate::http_client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_default();
@@ -968,10 +960,7 @@ impl AppState {
             return true;
         }
         let guard_wl = self.custom_whitelist.read();
-        if guard_wl.contains(domain) && !domain.contains('*') {
-            return true;
-        }
-        false
+        guard_wl.contains(domain) && !domain.contains('*')
     }
 
     pub fn is_exact_blocked(&self, domain: &str) -> Option<&'static str> {
@@ -1465,7 +1454,7 @@ impl AppState {
             .unwrap_or_default()
             .as_secs();
 
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(std::time::Duration::from_secs(45))
             .build()
             .map_err(|e| e.to_string())?;

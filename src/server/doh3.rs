@@ -16,6 +16,8 @@ use crate::dns::parser::build_servfail_response;
 use crate::state::AppState;
 
 const DOH3_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DOH3_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DOH3_MAX_QUERY_SIZE: usize = 4096;
 
 /// Builds a Quinn ServerConfig from a Rustls ServerConfig with DoH3 transport tuning.
 pub fn create_doh3_quinn_config(
@@ -163,13 +165,16 @@ async fn handle_doh3_connection(state: Arc<AppState>, conn: quinn::Connection) {
             Ok(Some(resolver)) => {
                 let state_c = state.clone();
                 tokio::spawn(async move {
-                    match resolver.resolve_request().await {
-                        Ok((req, stream)) => {
-                            handle_doh3_request(state_c, req, stream, client_ip).await;
+                    let request = async {
+                        match resolver.resolve_request().await {
+                            Ok((req, stream)) => {
+                                handle_doh3_request(state_c, req, stream, client_ip).await;
+                            }
+                            Err(error) => debug!("[doh3] Request read failed for {client_ip}: {error}"),
                         }
-                        Err(e) => {
-                            debug!("[doh3] Resolve request error from {}: {}", client_ip, e);
-                        }
+                    };
+                    if tokio::time::timeout(DOH3_REQUEST_TIMEOUT, request).await.is_err() {
+                        debug!("[doh3] Request timed out for {client_ip}");
                     }
                 });
             }
@@ -191,6 +196,18 @@ async fn handle_doh3_request<S>(
 ) where
     S: h3::quic::BidiStream<Bytes>,
 {
+    let authority = req.uri().authority().map(|authority| authority.as_str());
+    let host = authority.or_else(|| {
+        req.headers().get(http::header::HOST).and_then(|value| value.to_str().ok())
+    });
+    if !state.config.is_host_allowed(host) {
+        let mut response = http::Response::new(());
+        *response.status_mut() = http::StatusCode::NOT_FOUND;
+        let _ = stream.send_response(response).await;
+        let _ = stream.finish().await;
+        return;
+    }
+
     let path = req.uri().path();
     let method = req.method();
 
@@ -213,15 +230,35 @@ async fn handle_doh3_request<S>(
     let is_dns_query = path == "/dns-query" || path == "/";
 
     if is_dns_query {
+        let private = state.is_private_mode.load(std::sync::atomic::Ordering::Relaxed);
+        if private
+            && !crate::security::auth::check_auth(&state, None, req.headers(), "/dns-query")
+                .is_view_or_admin()
+        {
+            let mut response = http::Response::new(());
+            *response.status_mut() = http::StatusCode::FORBIDDEN;
+            let _ = stream.send_response(response).await;
+            let _ = stream.finish().await;
+            return;
+        }
+
         let query_wire = if method == http::Method::POST {
-            // Read body wire bytes (up to 4096 bytes)
             let mut body = Vec::new();
-            while let Ok(Some(mut chunk)) = stream.recv_data().await {
-                let to_read =
-                    std::cmp::min(chunk.remaining(), 4096_usize.saturating_sub(body.len()));
-                body.extend_from_slice(&chunk.copy_to_bytes(to_read));
-                if body.len() >= 4096 {
-                    break;
+            loop {
+                match stream.recv_data().await {
+                    Ok(Some(mut chunk)) => {
+                        if chunk.remaining() > DOH3_MAX_QUERY_SIZE - body.len() {
+                            let mut response = http::Response::new(());
+                            *response.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
+                            let _ = stream.send_response(response).await;
+                            let _ = stream.finish().await;
+                            return;
+                        }
+                        let len = chunk.remaining();
+                        body.extend_from_slice(&chunk.copy_to_bytes(len));
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
                 }
             }
             body
@@ -237,7 +274,7 @@ async fn handle_doh3_request<S>(
             }
             if let Some(val) = dns_b64 {
                 // Decode URL-safe base64
-                decode_b64_url(val).unwrap_or_default()
+                crate::server::base64::b64url_decode(val).unwrap_or_default()
             } else {
                 Vec::new()
             }
@@ -245,7 +282,7 @@ async fn handle_doh3_request<S>(
             Vec::new()
         };
 
-        if query_wire.is_empty() {
+        if query_wire.is_empty() || query_wire.len() > DOH3_MAX_QUERY_SIZE {
             if let Ok(resp) = http::Response::builder()
                 .status(http::StatusCode::BAD_REQUEST)
                 .header(http::header::CONTENT_TYPE, "text/plain")
@@ -253,7 +290,7 @@ async fn handle_doh3_request<S>(
             {
                 let _ = stream.send_response(resp).await;
                 let _ = stream
-                    .send_data(Bytes::from("Missing or empty DNS query wire payload\n"))
+                    .send_data(Bytes::from("Invalid DNS query wire payload length\n"))
                     .await;
                 let _ = stream.finish().await;
             }
@@ -264,20 +301,24 @@ async fn handle_doh3_request<S>(
         let resp_bytes = if !state.check_rate_limit(client_ip, None) {
             build_servfail_response(&query_wire)
         } else {
-            crate::server::doh::process_dns_wire_packet(
+            let (response, _, _, _) = crate::server::doh::process_dns_wire_packet_full(
                 state.clone(),
                 &query_wire,
                 client_ip,
                 None,
                 "DoH3",
             )
-            .await
+            .await;
+            response
         };
 
         if let Ok(resp) = http::Response::builder()
             .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/dns-message")
-            .header(http::header::CACHE_CONTROL, "public, max-age=60")
+            .header(
+                http::header::CACHE_CONTROL,
+                if private { "private, no-store" } else { "public, max-age=60" },
+            )
             .header("access-control-allow-origin", "*")
             .body(())
         {
@@ -302,41 +343,6 @@ async fn handle_doh3_request<S>(
     }
 }
 
-/// Helper to decode standard and URL-safe base64 without padding.
-fn decode_b64_url(input: &str) -> Option<Vec<u8>> {
-    let mut s = input.replace('-', "+").replace('_', "/");
-    while !s.len().is_multiple_of(4) {
-        s.push('=');
-    }
-    base64_decode_rfc4648(&s)
-}
-
-fn base64_decode_rfc4648(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf: u32 = 0;
-    let mut bits = 0;
-
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,7 +362,7 @@ mod tests {
     fn test_doh3_decode_b64_url() {
         let original = b"hello dns wire packet";
         let encoded = "aGVsbG8gZG5zIHdpcmUgcGFja2V0";
-        let decoded = decode_b64_url(encoded).unwrap();
+        let decoded = crate::server::base64::b64url_decode(encoded).unwrap();
         assert_eq!(decoded, original);
     }
 }

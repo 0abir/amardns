@@ -73,7 +73,7 @@ pub fn broadcast_peer_sync(
     let auth_header = format!("Bearer {}", master_key);
 
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(std::time::Duration::from_millis(2000))
             .build()
             .unwrap_or_default();

@@ -72,16 +72,16 @@ pub fn create_dot_tls_config(
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
 
-/// Thread-safe dynamic certificate resolver for hot-reloading TLS certificates without restart.
+/// Shares the configured certificate across the TLS and QUIC listeners.
 #[derive(Debug)]
 pub struct DynamicCertResolver {
-    current: parking_lot::RwLock<Arc<CertifiedKey>>,
+    current: Arc<CertifiedKey>,
 }
 
 impl DynamicCertResolver {
     pub fn new(certified_key: Arc<CertifiedKey>) -> Self {
         Self {
-            current: parking_lot::RwLock::new(certified_key),
+            current: certified_key,
         }
     }
 
@@ -121,9 +121,10 @@ impl DynamicCertResolver {
                 subject_alt_names.push(d.clone());
             }
         }
-        let certified_key = rcgen::generate_simple_self_signed(subject_alt_names)?;
-        let cert_der = certified_key.cert.der().to_vec();
-        let key_der = certified_key.signing_key.serialize_der();
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let cert = rcgen::CertificateParams::new(subject_alt_names)?.self_signed(&key_pair)?;
+        let cert_der = cert.der().to_vec();
+        let key_der = key_pair.serialize_der();
 
         let cert_chain = vec![CertificateDer::from(cert_der)];
         let private_key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -137,41 +138,15 @@ impl DynamicCertResolver {
         let certified_key = Arc::new(CertifiedKey::new(cert_chain, signing_key));
         Ok(Self::new(certified_key))
     }
-
-    pub fn update_from_pem(
-        &self,
-        cert_path: &str,
-        key_path: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
-
-        if certs.is_empty() {
-            return Err(format!("No certificates found in '{}'", cert_path).into());
-        }
-
-        let key = PrivateKeyDer::from_pem_file(key_path)?;
-
-        let signing_key = tokio_rustls::rustls::crypto::ring::sign::any_supported_type(&key)
-            .map_err(|e| format!("Signing key error: {}", e))?;
-
-        let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
-        *self.current.write() = certified_key;
-        tracing::info!(
-            "[tls] Dynamic TLS certificate resolver updated with live certificate from '{}'",
-            cert_path
-        );
-        Ok(())
-    }
 }
 
 impl ResolvesServerCert for DynamicCertResolver {
     fn resolve(&self, _client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-        Some(self.current.read().clone())
+        Some(self.current.clone())
     }
 }
 
-/// Creates a dynamic rustls ServerConfig for DoT backed by a hot-reloadable certificate resolver.
+/// Creates a dynamic rustls ServerConfig for DoT backed by a shared certificate resolver.
 /// Uses flexible ALPN (accepts both ALPN "dot" and clients with no ALPN like Android/doggo).
 pub fn create_dynamic_dot_server_config(
     resolver: Arc<DynamicCertResolver>,
@@ -183,7 +158,7 @@ pub fn create_dynamic_dot_server_config(
     Ok(Arc::new(config))
 }
 
-/// Creates a dynamic rustls ServerConfig for DoH/HTTPS backed by a hot-reloadable certificate resolver.
+/// Creates a dynamic rustls ServerConfig for DoH/HTTPS backed by a shared certificate resolver.
 /// Configures ALPN for HTTP/2 and HTTP/1.1.
 pub fn create_dynamic_doh_server_config(
     resolver: Arc<DynamicCertResolver>,
@@ -195,7 +170,7 @@ pub fn create_dynamic_doh_server_config(
     Ok(Arc::new(config))
 }
 
-/// Creates a dynamic rustls ServerConfig for DoQ (RFC 9250 "doq" ALPN) backed by a hot-reloadable certificate resolver.
+/// Creates a dynamic rustls ServerConfig for DoQ (RFC 9250 "doq" ALPN) backed by a shared certificate resolver.
 pub fn create_dynamic_doq_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
@@ -206,7 +181,7 @@ pub fn create_dynamic_doq_server_config(
     Ok(Arc::new(config))
 }
 
-/// Creates a dynamic rustls ServerConfig for DoH3 (RFC 9114 "h3" ALPN) backed by a hot-reloadable certificate resolver.
+/// Creates a dynamic rustls ServerConfig for DoH3 (RFC 9114 "h3" ALPN) backed by a shared certificate resolver.
 pub fn create_dynamic_doh3_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
@@ -263,9 +238,13 @@ where
                     let (real_client_addr, pre_read) = crate::server::dot::parse_proxy_v2_header(&mut tcp_stream, remote_addr).await;
                     let stream = crate::server::dot::PrefixedStream::new(pre_read, tcp_stream);
 
-                    let tls_stream = match acceptor.accept(stream).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    let tls_stream = match tokio::time::timeout(std::time::Duration::from_secs(8), acceptor.accept(stream)).await {
+                        Ok(Ok(s)) => s,
+                        Err(_) => {
+                            tracing::debug!("[tls] Handshake timed out from {}", real_client_addr);
+                            return;
+                        }
+                        Ok(Err(e)) => {
                             let err_str = e.to_string().to_lowercase();
                             if !err_str.contains("eof") && !err_str.contains("unexpected eof") && !err_str.contains("connection reset") {
                                 tracing::debug!("[tls] Handshake error from {}: {}", real_client_addr, e);

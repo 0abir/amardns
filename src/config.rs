@@ -15,20 +15,14 @@ pub struct Config {
     pub upstream_cron: String,
     pub upstream_tz: String,
     pub safe_browsing_keys: Vec<String>,
-    pub desec_domains: Vec<String>,
-    pub duckdns_domains: Vec<String>,
-    pub dynu_domains: Vec<String>,
+
     pub custom_domains: Vec<String>,
     pub platform_domain: bool,
     pub shield_fly_dev: bool,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
     pub tls_enabled: bool,
-    pub desec_token: Option<String>,
-    pub duckdns_token: Option<String>,
-    pub dynu_api_key: Option<String>,
-    pub zerossl_api_key: Option<String>,
-    pub acme_enabled: bool,
+
     pub plain53_enabled: bool,
     pub plain53_host: String,
     pub plain53_udp_host: String,
@@ -97,23 +91,7 @@ impl Config {
             .filter(|k| !k.is_empty())
             .collect();
 
-        let desec_domains = parse_domain_list(&["DESEC_DOMAIN", "DESEC_DOMAINS"]);
-        let duckdns_domains = parse_domain_list(&["DUCKDNS_DOMAIN", "DUCKDNS_DOMAINS"]);
-        let dynu_domains = parse_domain_list(&["DYNU_DOMAIN", "DYNU_DOMAINS"]);
-        let generic_custom = parse_domain_list(&["CUSTOM_DOMAINS", "ALLOWED_DOMAINS"]);
-
-        let mut custom_domains: Vec<String> = Vec::new();
-        for d in desec_domains
-            .iter()
-            .chain(duckdns_domains.iter())
-            .chain(dynu_domains.iter())
-            .chain(generic_custom.iter())
-        {
-            if !custom_domains.contains(d) {
-                custom_domains.push(d.clone());
-            }
-        }
-
+        let custom_domains = parse_domain_list(&["CUSTOM_DOMAINS", "ALLOWED_DOMAINS"]);
         let has_custom_domains = !custom_domains.is_empty();
 
         // PLATFORM_DOMAIN controls access via platform domain (*.fly.dev). Defaults to true.
@@ -135,35 +113,6 @@ impl Config {
         }
 
         let shield_fly_dev = !platform_domain;
-
-        let desec_token = env::var("DESEC_TOKEN")
-            .or_else(|_| env::var("DEDYN_TOKEN"))
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let duckdns_token = env::var("DUCKDNS_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let dynu_api_key = env::var("DYNU_API_KEY")
-            .or_else(|_| env::var("DYNU_KEY"))
-            .or_else(|_| env::var("DYNU_TOKEN"))
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let zerossl_api_key = env::var("ZEROSSL_API_KEY")
-            .or_else(|_| env::var("ZEROSSL_KEY"))
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let acme_enabled = env::var("ACME_ENABLED")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(
-                desec_token.is_some()
-                    || duckdns_token.is_some()
-                    || dynu_api_key.is_some()
-                    || zerossl_api_key.is_some(),
-            );
 
         let port = parse_port("PORT", 443);
         let dot_port = parse_port("DOT_PORT", 853);
@@ -222,20 +171,14 @@ impl Config {
             upstream_cron: env::var("UPSTREAM_CRON").unwrap_or_else(|_| "0 0 * * *".to_string()),
             upstream_tz: env::var("UPSTREAM_TZ").unwrap_or_else(|_| "Asia/Dhaka".to_string()),
             safe_browsing_keys,
-            desec_domains,
-            duckdns_domains,
-            dynu_domains,
+
             custom_domains,
             platform_domain,
             shield_fly_dev,
             tls_cert_path,
             tls_key_path,
             tls_enabled,
-            desec_token,
-            duckdns_token,
-            dynu_api_key,
-            zerossl_api_key,
-            acme_enabled,
+
             plain53_enabled: env::var("PLAIN53_ENABLED")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
@@ -313,10 +256,10 @@ impl Config {
         }
 
         // ── DNS_ACCESS_MODE ─────────────────────────────────────────────────
-        let mode = self.dns_access_mode.as_str();
-        if mode != "public" && mode != "private" {
+        let mode = self.dns_access_mode.trim();
+        if !mode.eq_ignore_ascii_case("public") && !mode.eq_ignore_ascii_case("private") {
             issues.push(format!(
-                "WARNING: DNS_ACCESS_MODE value '{}' is not recognised. Expected 'public' or 'private'.",
+                "ERROR: DNS_ACCESS_MODE value '{}' is not recognised. Expected 'public' or 'private'.",
                 mode
             ));
         }
@@ -352,7 +295,7 @@ impl Config {
     /// Returns `true` when the server is configured for private (authenticated)
     /// access only.
     pub fn access_mode_is_private(&self) -> bool {
-        self.dns_access_mode.trim().eq_ignore_ascii_case("private")
+        !self.dns_access_mode.trim().eq_ignore_ascii_case("public")
     }
 
     /// Verifies if an incoming HTTP Host header is allowed under custom domain & shield policies.

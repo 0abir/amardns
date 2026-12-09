@@ -226,36 +226,10 @@ impl TrustAnchorStore {
         }
         let xml_bytes = xml_resp.bytes().await?;
 
-        // Cryptographically verify S/MIME PKCS#7 detached signature (RFC 7958)
-        match p7s_resp {
-            Ok(p7s_ok) if p7s_ok.status().is_success() => {
-                let p7s_bytes = p7s_ok.bytes().await?;
-                if let Err(e) =
-                    crate::dns::pkcs7::verify_iana_root_anchors_smime(&xml_bytes, &p7s_bytes)
-                {
-                    tracing::error!(
-                        "[dnssec] S/MIME signature verification failed for IANA root anchors: {}. Rejecting update to prevent trust anchor poisoning.",
-                        e
-                    );
-                    return Err(format!("S/MIME signature verification failed: {}", e).into());
-                }
-                tracing::info!(
-                    "[dnssec] Cryptographic S/MIME PKCS#7 signature verified against pinned ICANN Root CA (RFC 7958)"
-                );
-            }
-            Ok(p7s_err) => {
-                tracing::warn!(
-                    "[dnssec] Failed to retrieve IANA root anchors S/MIME signature (.p7s): HTTP {}. Proceeding with transport-level TLS validation.",
-                    p7s_err.status()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[dnssec] S/MIME signature network request failed ({}). Proceeding with transport-level TLS validation.",
-                    e
-                );
-            }
-        }
+        // Keep the existing trust anchors unless both downloads verify together.
+        let p7s = p7s_resp?.error_for_status()?.bytes().await?;
+        crate::dns::pkcs7::verify_iana_root_anchors_smime(&xml_bytes, &p7s)
+            .map_err(|error| format!("IANA trust-anchor signature verification failed: {error}"))?;
 
         let xml = String::from_utf8(xml_bytes.to_vec())?;
         let count = self.parse_and_update(&xml, None);
@@ -1906,9 +1880,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live access to the IANA HTTPS endpoints"]
     async fn test_trust_anchor_store_sync_from_iana_live() {
         let store = TrustAnchorStore::new();
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
