@@ -1491,7 +1491,8 @@ footer{text-align:center;padding:22px 0 6px;font-size:9px;color:var(--mut);lette
       </p>
       <div style="display:flex;justify-content:center;gap:16px;margin-bottom:12px;font-size:10px;font-family:var(--fm);flex-wrap:wrap">
         <div>Binary Source: <span id="fw-source" style="color:var(--acc);font-weight:700">Detecting…</span></div>
-        <div>Active Version: <span id="fw-cur-ver" style="color:var(--txt)">Detecting…</span></div>
+        <div>Engine Version: <span id="fw-cur-ver" style="color:var(--txt)">Detecting…</span></div>
+        <div>Running Build: <span id="fw-running-build" style="color:var(--txt)">Detecting…</span></div>
         <div>Latest Release: <span id="fw-lat-ver" style="color:var(--mut)">—</span></div>
       </div>
       <div class="brow-c" style="gap:8px;justify-content:center;flex-wrap:wrap">
@@ -4236,16 +4237,26 @@ function clearSH(){
 function clearInc(){api('/api/incident','DELETE').then(function(){toast('Incident cleared','ok');go();}).catch(function(e){toast(e.message,'er');});}
 
 // Binary Firmware Management
+function renderRunningBuild(runtime){
+  var version=document.getElementById('fw-cur-ver');
+  if(version)version.textContent='v'+runtime.current_version;
+  var build=document.getElementById('fw-running-build');
+  if(build){
+    build.textContent=runtime.running_build_tag ||
+      (runtime.running_sha256 ? 'SHA-256 '+runtime.running_sha256.slice(0,12) : 'Unavailable');
+    build.title=runtime.running_sha256 || '';
+  }
+}
 function checkBinaryUpdate(){
   var msg=document.getElementById('fw-msg');
   if(msg){msg.style.display='block';msg.style.background='rgba(0,229,204,0.1)';msg.style.color='var(--acc)';msg.textContent='Querying GitHub releases…';}
+  api('/api/system/update/runtime').then(renderRunningBuild).catch(function(){});
   api('/api/system/update/check').then(function(d){
     if(d.ok){
       var srcEl=document.getElementById('fw-source');
-      var curEl=document.getElementById('fw-cur-ver');
       var latEl=document.getElementById('fw-lat-ver');
       if(srcEl){srcEl.textContent=d.has_backup?'Active (/amardns) [Fallback Ready]':'Active (/amardns)';srcEl.style.color=d.has_backup?'var(--good)':'var(--acc)';}
-      if(curEl){curEl.textContent='v'+d.current_version;}
+      renderRunningBuild(d);
       if(latEl){latEl.textContent=d.latest_version;}
       if(msg){
         if(d.update_available){
@@ -4325,8 +4336,8 @@ function openVersionPicker() {
   backdrop.setAttribute('aria-hidden', 'false');
 
   var curVerEl = document.getElementById('vp-cur-ver');
-  var fwCur = document.getElementById('fw-cur-ver');
-  if (curVerEl && fwCur) curVerEl.textContent = fwCur.textContent || 'v1.0.11';
+  var fwBuild = document.getElementById('fw-running-build');
+  if (curVerEl && fwBuild) curVerEl.textContent = fwBuild.textContent;
 
   var searchIn = document.getElementById('vp-search-input');
   if (searchIn) {
@@ -4585,14 +4596,15 @@ function verifyBinaryRestart(d, action) {
       attempts++;
       api('/api/system/update/runtime').then(function(runtime) {
         if (runtime.process_epoch === d.previous_epoch ||
-            runtime.current_version !== d.installed_version) {
+            runtime.current_version !== d.installed_version ||
+            (d.installed_sha256 && runtime.running_sha256 !== d.installed_sha256)) {
           throw new Error('The requested binary has not started');
         }
-        _fwSetProgress(100, action + ' COMPLETE', 'AmarDNS v' + runtime.current_version);
-        _fwLog('Running AmarDNS v' + runtime.current_version, 'var(--good)');
-        var version = document.getElementById('fw-cur-ver');
-        if (version) version.textContent = 'v' + runtime.current_version;
-        toast(action + ' complete · v' + runtime.current_version, 'ok', 6000);
+        var build = runtime.running_build_tag || 'v' + runtime.current_version;
+        _fwSetProgress(100, action + ' COMPLETE', 'AmarDNS ' + build);
+        _fwLog('Running AmarDNS ' + build, 'var(--good)');
+        renderRunningBuild(runtime);
+        toast(action + ' complete · ' + build, 'ok', 6000);
         _resetSelectedVersion();
         _fwHidePanelAfterSuccess();
         setTimeout(go, 1500);

@@ -1720,12 +1720,19 @@ async fn handle_self_update_check(
     match fetch_release_metadata(&client, "/releases/latest").await {
         Ok(json) => {
             let tag = json["tag_name"].as_str().unwrap_or("unknown");
-            let has_update = release_version_tuple(tag) > release_version_tuple(current_version);
+            let latest_version = release_version_tuple(tag);
+            let embedded_version = release_version_tuple(current_version);
+            let latest_digest = release_asset_sha256(&json, cfg!(target_arch = "aarch64"));
+            let has_update = latest_version > embedded_version
+                || (latest_version == embedded_version
+                    && latest_digest.zip(running_sha256()).is_some_and(|(latest, running)| latest != running));
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
                     "current_version": current_version,
+                    "running_build_tag": running_build_tag(),
+                    "running_sha256": running_sha256(),
                     "latest_version": tag,
                     "update_available": has_update,
                     "running_software": "/amardns",
@@ -1791,6 +1798,8 @@ async fn update_runtime(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
     Json(serde_json::json!({
         "current_version": env!("CARGO_PKG_VERSION"),
+        "running_build_tag": running_build_tag(),
+        "running_sha256": running_sha256(),
         "process_epoch": process_epoch(),
     })).into_response()
 }
@@ -1821,6 +1830,7 @@ async fn handle_self_update(
                 "ok": true,
                 "message": installed.message,
                 "installed_version": installed.version,
+                "installed_sha256": installed.sha256,
                 "previous_epoch": process_epoch(),
                 "restarting": true
             })),
@@ -1855,6 +1865,7 @@ async fn handle_self_rollback(
                 "ok": true,
                 "message": restored.message,
                 "installed_version": restored.version,
+                "installed_sha256": restored.sha256,
                 "previous_epoch": process_epoch(),
                 "restarting": true
             })),
@@ -2252,6 +2263,7 @@ pub async fn perform_rollback() -> Result<InstalledUpdate, String> {
     Ok(InstalledUpdate {
         message: format!("Restored {source_display} to /amardns. In-place restart triggered."),
         version: restored_version,
+        sha256: sha256_hex(&data),
     })
 }
 
@@ -2605,7 +2617,8 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
     let releases_json = releases_json.as_array().ok_or("Expected a list of releases")?;
 
     let is_arm64 = std::env::consts::ARCH == "aarch64";
-    let current_pkg_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let running_tag = running_build_tag();
+    let running_digest = running_sha256();
     let mut results = Vec::new();
 
     for rel in releases_json {
@@ -2619,11 +2632,12 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
         let prerelease = rel["prerelease"].as_bool().unwrap_or(false);
         let html_url = rel["html_url"].as_str().unwrap_or("").to_string();
 
-        let has_binary = rel["assets"].as_array()
-            .and_then(|assets| release_binary_name(assets, is_arm64)).is_some();
-
-        let is_current =
-            tag == current_pkg_ver || tag.trim_start_matches('v') == env!("CARGO_PKG_VERSION");
+        let assets = rel["assets"].as_array();
+        let binary_name = assets.and_then(|assets| release_binary_name(assets, is_arm64));
+        let has_binary = binary_name.is_some();
+        let is_current = running_tag == Some(tag.as_str())
+            && running_digest.is_some()
+            && release_asset_sha256(rel, is_arm64) == running_digest;
 
         results.push(RemoteReleaseInfo {
             tag,
@@ -2718,6 +2732,100 @@ fn release_binary_name(assets: &[serde_json::Value], arm64: bool) -> Option<&'st
 const MAX_RELEASE_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RELEASE_SIGNATURE_BYTES: usize = 4096;
 
+const BUILD_HISTORY_LIMIT: usize = 16;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct InstalledBuild {
+    tag: String,
+    sha256: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref()
+        .iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn release_asset_sha256(release: &serde_json::Value, arm64: bool) -> Option<&str> {
+    let assets = release["assets"].as_array()?;
+    let name = release_binary_name(assets, arm64)?;
+    assets.iter().find(|asset| asset["name"] == name)?["digest"]
+        .as_str()?.strip_prefix("sha256:")
+}
+
+fn build_history_path() -> &'static std::path::Path {
+    let data = std::path::Path::new("/data");
+    std::path::Path::new(if data.is_dir() {
+        "/data/amardns-builds.json"
+    } else {
+        "/.amardns-builds.json"
+    })
+}
+
+fn read_build_history(path: &std::path::Path) -> Vec<InstalledBuild> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes)).is_err()
+    {
+        return Vec::new();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn build_tag_for_digest(path: &std::path::Path, digest: &str) -> Option<String> {
+    read_build_history(path).into_iter().find(|entry| entry.sha256 == digest)
+        .map(|entry| entry.tag)
+}
+
+fn remember_build(path: &std::path::Path, tag: &str, sha256: &str) -> Result<(), String> {
+    let mut history = read_build_history(path);
+    history.retain(|entry| entry.sha256 != sha256);
+    history.truncate(BUILD_HISTORY_LIMIT - 1);
+    history.insert(0, InstalledBuild { tag: tag.into(), sha256: sha256.into() });
+    let bytes = serde_json::to_vec(&history).map_err(|error| error.to_string())?;
+    let staged = StagedBinary(path.with_extension(format!("stage-{}", unique_stage_suffix())));
+    stage_binary_file(&staged.0, &bytes, false)?;
+    std::fs::rename(&staged.0, path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+        .and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn running_sha256() -> Option<&'static str> {
+    static DIGEST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        use std::io::Read;
+        // Linux exposes the running inode even while an OTA update renames its on-disk path.
+        #[cfg(target_os = "linux")]
+        let path = std::path::PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let path = std::env::current_exe().ok()?;
+        let mut file = std::fs::File::open(path).ok()?.take(MAX_RELEASE_BINARY_BYTES as u64 + 1);
+        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = [0; 16 * 1024];
+        let mut length = 0;
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            length += read;
+            if length > MAX_RELEASE_BINARY_BYTES {
+                return None;
+            }
+            context.update(&buffer[..read]);
+        }
+        Some(context.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+    }).as_deref()
+}
+
+fn running_build_tag() -> Option<&'static str> {
+    static TAG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| build_tag_for_digest(build_history_path(), running_sha256()?)).as_deref()
+}
+
+
 #[doc(hidden)]
 pub fn verify_persistent_binary(path: &std::path::Path) -> Result<(), String> {
     use std::io::Read;
@@ -2797,6 +2905,7 @@ fn stage_binary_file(path: &std::path::Path, bytes: &[u8], executable: bool) -> 
 pub struct InstalledUpdate {
     pub message: String,
     pub version: String,
+    pub sha256: String,
 }
 
 /// Download, verify, and install binary (latest or specific target version) to /amardns, backing up current to /amardns.bak.
@@ -2877,12 +2986,7 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         return Err("Security violation: Malformed SHA256 checksum asset.".to_string());
     }
 
-    let actual_digest = ring::digest::digest(&ring::digest::SHA256, &bin_bytes);
-    let actual_sha: String = actual_digest
-        .as_ref()
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let actual_sha = sha256_hex(&bin_bytes);
     if actual_sha != expected_sha {
         return Err(format!(
             "Security alert: SHA256 checksum verification failed! Expected {}, got {}",
@@ -2987,6 +3091,13 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         }
     }
 
+    if signature.is_some() {
+        let _ = running_build_tag();
+        if let Err(error) = remember_build(build_history_path(), tag_name, &actual_sha) {
+            tracing::warn!(%error, "Could not save the installed release label");
+        }
+    }
+
     tracing::info!(
         "[update] AmarDNS binary installed to {} (version {}). Triggering restart...",
         target_bin,
@@ -3026,12 +3137,37 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
             tag_name, bin_bytes.len() as f64 / 1_048_576.0
         ),
         version: installed_version,
+        sha256: actual_sha,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_build_labels_follow_the_running_digest() {
+        let directory = std::env::temp_dir().join(format!("amardns-build-id-{}", unique_stage_suffix()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("builds.json");
+        let beta = sha256_hex(b"beta binary");
+        let stable = sha256_hex(b"stable binary");
+
+        remember_build(&path, "v1.0.45-beta", &beta).unwrap();
+        remember_build(&path, "v1.0.45-custom.4", &stable).unwrap();
+        assert_eq!(build_tag_for_digest(&path, &beta).as_deref(), Some("v1.0.45-beta"));
+        assert_eq!(build_tag_for_digest(&path, &stable).as_deref(), Some("v1.0.45-custom.4"));
+        assert_eq!(build_tag_for_digest(&path, &sha256_hex(b"untracked")), None);
+
+        remember_build(&path, "v1.0.45-ultimate", &stable).unwrap();
+        assert_eq!(build_tag_for_digest(&path, &stable).as_deref(), Some("v1.0.45-ultimate"));
+        for index in 0..BUILD_HISTORY_LIMIT {
+            remember_build(&path, "v1.0.45", &sha256_hex(&index.to_le_bytes())).unwrap();
+        }
+        assert_eq!(read_build_history(&path).len(), BUILD_HISTORY_LIMIT);
+        assert_eq!(build_tag_for_digest(&path, &beta), None);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn test_list_software_binaries_structure() {
