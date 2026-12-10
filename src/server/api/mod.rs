@@ -17,6 +17,9 @@ pub struct DnsQueryParam {
     pub name: Option<String>,
     #[serde(rename = "type")]
     pub qtype: Option<String>,
+    pub cd: Option<bool>,
+    #[serde(rename = "do", alias = "do_bit")]
+    pub do_bit: Option<bool>,
     pub device: Option<String>,
     pub client: Option<String>,
     pub key: Option<String>,
@@ -52,47 +55,100 @@ pub struct NuclearWipeReq {
     pub nuke_token: Option<String>,
 }
 
-/// Multi-Machine Cluster Peer Sync Broadcaster
-pub fn broadcast_peer_sync(
+/// Sends to the running machines advertised by the Fly private network and waits for acknowledgements.
+pub async fn broadcast_peer_sync(
     headers: &HeaderMap,
-    master_key: &str,
+    config: &crate::config::Config,
     method: reqwest::Method,
     path: &str,
     body: Option<serde_json::Value>,
-) {
-    if headers.contains_key("x-peer-sync") {
-        return;
+) -> Result<usize, String> {
+    if headers.get("x-peer-sync").is_some_and(|value| value == "1") {
+        return Ok(0);
     }
-    let app_name = match std::env::var("FLY_APP_NAME") {
-        Ok(name) if !name.is_empty() => name,
-        _ => return,
+    let Ok(app) = std::env::var("FLY_APP_NAME") else {
+        return Ok(0);
     };
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
-    let path = path.to_string();
-    let auth_header = format!("Bearer {}", master_key);
-
-    tokio::spawn(async move {
-        let client = crate::http_client::builder()
-            .timeout(std::time::Duration::from_millis(2000))
-            .build()
-            .unwrap_or_default();
-
-        let host = format!("{}.internal:{}", app_name, port);
-        if let Ok(iter) = tokio::net::lookup_host(host).await {
-            let addrs: Vec<std::net::SocketAddr> = iter.collect();
-            for addr in addrs {
-                let url = format!("http://{}/{}", addr, path.trim_start_matches('/'));
-                let mut req = client
-                    .request(method.clone(), &url)
-                    .header("x-peer-sync", "1")
-                    .header("authorization", &auth_header);
-                if let Some(ref b) = body {
-                    req = req.json(b);
-                }
-                let _ = req.send().await;
-            }
+    let own_ip = std::env::var("FLY_PRIVATE_IP")
+        .ok()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .ok_or("Cannot identify this Fly Machine's private IP")?;
+    let mesh = format!("{app}.internal");
+    let addresses = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((mesh.as_str(), config.port)),
+    )
+    .await
+    .map_err(|_| "Peer discovery timed out")?
+    .map_err(|_| "Peer discovery failed")?;
+    let mut peers = std::collections::HashSet::new();
+    for addr in addresses {
+        if let std::net::IpAddr::V6(ip) = addr.ip()
+            && ip.is_unique_local()
+            && addr.ip() != own_ip
+        {
+            peers.insert(addr);
         }
-    });
+    }
+    let total = peers.len();
+    if total == 0 {
+        return Ok(0);
+    }
+    let hostname = config
+        .custom_domains
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("{app}.fly.dev"));
+    let tls = config.is_tls_enabled();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failures = 0;
+    for addr in peers {
+        if tasks.len() == 8 && !matches!(tasks.join_next().await, Some(Ok(true))) {
+            failures += 1;
+        }
+        let builder = crate::http_client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(4));
+        // Pin the authenticated peer connection to its discovered private address; keep SNI
+        // and Host equal to the certificate name when the application terminates TLS.
+        let (builder, url) = if tls {
+            (
+                builder.resolve(&hostname, addr),
+                format!("https://{hostname}:{}{path}", addr.port()),
+            )
+        } else {
+            (builder, format!("http://{addr}{path}"))
+        };
+        let client = builder
+            .build()
+            .map_err(|_| "Could not configure peer HTTP client")?;
+        let mut request = client
+            .request(method.clone(), url)
+            .header("x-peer-sync", "1")
+            .bearer_auth(&config.dns_master_key);
+        if let Some(value) = &body {
+            request = request.json(value);
+        }
+        tasks.spawn(async move {
+            request
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        if !matches!(result, Ok(true)) {
+            failures += 1;
+        }
+    }
+    if failures == 0 {
+        Ok(total)
+    } else {
+        Err(format!(
+            "{failures} of {total} running peers did not acknowledge the change"
+        ))
+    }
 }
 
 /// Aggregates all REST API subrouters.

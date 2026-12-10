@@ -1,95 +1,147 @@
 use amardns::config::Config;
 use amardns::dns::parser::build_query_wire;
 use amardns::server::doh::create_doh_router;
-use amardns::server::doh3::start_doh3_server;
-use amardns::server::doq::start_doq_server;
-use amardns::server::dot::start_dot_server;
-use amardns::server::plain::{start_plain_tcp, start_plain_udp};
+use amardns::server::doh3::{create_doh3_quinn_config, serve_doh3};
+use amardns::server::doq::{create_doq_quinn_config, serve_doq};
+use amardns::server::dot::serve_dot;
+use amardns::server::plain::{serve_plain_tcp, serve_plain_udp};
 use amardns::server::tls::{
-    DynamicCertResolver, create_dynamic_doh3_server_config, create_dynamic_doq_server_config,
-    create_dynamic_dot_server_config,
+    DynamicCertResolver, create_dynamic_doh_server_config, create_dynamic_doh3_server_config,
+    create_dynamic_doq_server_config, create_dynamic_dot_server_config, serve_http,
 };
 use amardns::state::{AppState, BlockEntry};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::rustls;
 
-#[derive(Debug)]
-struct NoCertVerification;
+fn assert_blocked_answer(wire: &[u8]) {
+    let (rcode, answers) =
+        amardns::dns::parser::parse_answers_for_doh_json(wire, "e2e-blocked.test");
+    assert_eq!(rcode, 0);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].name.trim_end_matches('.'), "e2e-blocked.test");
+    assert_eq!(answers[0].r#type, 1);
+    assert_eq!(answers[0].data, "0.0.0.0");
+}
 
-impl rustls::client::danger::ServerCertVerifier for NoCertVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+#[test]
+fn ota_preflight_checks_requested_tls_mode_without_runtime_secrets() {
+    let run = |mode: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_amardns"))
+            .env_clear()
+            .env("HYBRID_TLS", mode)
+            .arg("--verify")
+            .output()
+            .unwrap()
+    };
+    assert!(run("false").status.success());
+    let enabled = run("true");
+    assert_eq!(enabled.status.success(), cfg!(feature = "hybrid-tls"));
+    if cfg!(feature = "hybrid-tls") {
+        assert!(enabled.stdout.starts_with(b"AMARDNS_OK:"));
+    } else {
+        assert!(String::from_utf8_lossy(&enabled.stderr).contains("hybrid-tls feature"));
     }
+    assert!(!run("typo").status.success());
+}
 
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-        ]
+#[test]
+fn a_required_socket_or_certificate_failure_prevents_startup() {
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    for (env, expected) in [
+        (
+            vec![
+                ("TLS_ENABLED", "true"),
+                ("TLS_CERT_PATH", "/missing/amardns-cert.pem"),
+                ("TLS_KEY_PATH", "/missing/amardns-key.pem"),
+            ],
+            "No such file",
+        ),
+        (
+            vec![("DOQ_ENABLED", "true"), ("DOQ_PORT", port.as_str())],
+            "Address already in use",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_amardns"))
+            .env_clear()
+            .env("DISABLE_IN_PLACE_UPDATES", "1")
+            .env("HOST", "127.0.0.1")
+            .env("UDP_HOST", "127.0.0.1")
+            .env("PORT", &port)
+            .env("DOT_PORT", free_tcp_port_other_than(&port))
+            .env("DOH3_ENABLED", "false")
+            .env("DOQ_ENABLED", "false")
+            .env("DB_PATH", ":memory:")
+            .env("DNS_MASTER_KEY", "test-master-key-for-e2e")
+            .envs(env)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "unexpected startup error: {stderr}"
+        );
     }
 }
 
-fn get_free_ports(count: usize) -> Vec<u16> {
-    let mut listeners = Vec::with_capacity(count);
-    let mut ports = Vec::with_capacity(count);
-    for _ in 0..count {
+fn free_tcp_port_other_than(occupied: &str) -> String {
+    loop {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        ports.push(listener.local_addr().unwrap().port());
-        listeners.push(listener);
+        let port = listener.local_addr().unwrap().port().to_string();
+        if port != occupied {
+            return port;
+        }
     }
-    drop(listeners);
-    ports
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_all_protocols_suite() {
-    let ports = get_free_ports(6);
-    let udp_port = ports[0];
-    let tcp_port = ports[1];
-    let doh_port = ports[2];
-    let dot_port = ports[3];
-    let doq_port = ports[4];
-    let doh3_port = ports[5];
-
-    let cert_resolver = Arc::new(
-        DynamicCertResolver::from_self_signed(&["localhost".to_string(), "127.0.0.1".to_string()])
-            .expect("Failed to create self-signed cert resolver"),
-    );
-
+    amardns::http_client::install_tls_provider();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let der = cert.cert.der().clone();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+    let certified_key = rustls::sign::CertifiedKey::from_der(
+        vec![der.clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        rustls::crypto::CryptoProvider::get_default().unwrap(),
+    )
+    .unwrap();
+    let cert_resolver = Arc::new(DynamicCertResolver::new(Arc::new(certified_key)));
+    let doh_tls = create_dynamic_doh_server_config(cert_resolver.clone()).unwrap();
     let dot_tls = create_dynamic_dot_server_config(cert_resolver.clone())
         .expect("Failed to create DoT TLS config");
     let doq_tls = create_dynamic_doq_server_config(cert_resolver.clone())
         .expect("Failed to create DoQ TLS config");
     let doh3_tls = create_dynamic_doh3_server_config(cert_resolver.clone())
         .expect("Failed to create DoH3 TLS config");
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dot = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doq = amardns::server::bind_quic_endpoint(
+        "127.0.0.1",
+        0,
+        create_doq_quinn_config(doq_tls).unwrap(),
+    )
+    .unwrap();
+    let doh3 = amardns::server::bind_quic_endpoint(
+        "127.0.0.1",
+        0,
+        create_doh3_quinn_config(doh3_tls).unwrap(),
+    )
+    .unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let doh_port = doh.local_addr().unwrap().port();
+    let dot_port = dot.local_addr().unwrap().port();
+    let doq_port = doq.local_addr().unwrap().port();
+    let doh3_port = doh3.local_addr().unwrap().port();
 
     let mut config = Config::from_env();
     config.host = "127.0.0.1".to_string();
@@ -118,64 +170,38 @@ async fn test_e2e_all_protocols_suite() {
         },
     );
 
-    // 1. Spawn Plain UDP listener
-    let state_udp = state.clone();
-    let rx_udp = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        start_plain_udp(state_udp, "127.0.0.1", udp_port, rx_udp).await;
-    });
-
-    // 2. Spawn Plain TCP listener
-    let state_tcp = state.clone();
-    let rx_tcp = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        start_plain_tcp(state_tcp, "127.0.0.1", tcp_port, rx_tcp).await;
-    });
-
-    // 3. Spawn DoT listener
-    let state_dot = state.clone();
-    let rx_dot = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        let _ = start_dot_server(state_dot, "127.0.0.1", dot_port, Some(dot_tls), rx_dot).await;
-    });
-
-    // 4. Spawn DoH listener
-    let doh_app = create_doh_router(state.clone());
-    let doh_listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", doh_port))
-        .await
-        .expect("Failed to bind DoH listener");
-    let mut rx_doh = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        let _ = axum::serve(
-            doh_listener,
-            doh_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            while rx_doh.changed().await.is_ok() {
-                if *rx_doh.borrow() {
-                    break;
-                }
-            }
-        })
-        .await;
-    });
-
-    // 5. Spawn DoQ listener
-    let state_doq = state.clone();
-    let rx_doq = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        let _ = start_doq_server(state_doq, "127.0.0.1", doq_port, doq_tls, rx_doq).await;
-    });
-
-    // 6. Spawn DoH3 listener
-    let state_doh3 = state.clone();
-    let rx_doh3 = state.shutdown_rx.clone();
-    tokio::spawn(async move {
-        let _ = start_doh3_server(state_doh3, "127.0.0.1", doh3_port, doh3_tls, rx_doh3).await;
-    });
-
-    // Allow all socket listeners to complete startup
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(serve_plain_udp(
+        state.clone(),
+        udp,
+        state.shutdown_rx.clone(),
+    ));
+    tasks.spawn(serve_plain_tcp(
+        state.clone(),
+        tcp,
+        state.shutdown_rx.clone(),
+    ));
+    tasks.spawn(serve_dot(
+        state.clone(),
+        dot,
+        Some(dot_tls),
+        state.shutdown_rx.clone(),
+    ));
+    tasks.spawn(serve_http(
+        doh,
+        create_doh_router(state.clone()),
+        Some(doh_tls),
+        state.config.clone(),
+        state.shutdown_rx.clone(),
+    ));
+    let doq_task = tokio::spawn(serve_doq(state.clone(), doq, state.shutdown_rx.clone()));
+    let doh3_task = tokio::spawn(serve_doh3(state.clone(), doh3, state.shutdown_rx.clone()));
+    let req_client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_der(der.as_ref()).unwrap()])
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
 
     let query_wire = build_query_wire("e2e-blocked.test", 1);
     let prefix = (query_wire.len() as u16).to_be_bytes();
@@ -197,6 +223,7 @@ async fn test_e2e_all_protocols_suite() {
         assert!(len >= 12, "UDP response packet too short: {} bytes", len);
         assert_eq!(&buf[0..2], &query_wire[0..2], "UDP Transaction ID mismatch");
         assert_ne!(buf[2] & 0x80, 0, "UDP QR bit not set to response");
+        assert_blocked_answer(&buf[..len]);
     }
 
     // ─── Test 2: Plain TCP (RFC 1035 / RFC 7766) ───────────────────────────────
@@ -230,13 +257,13 @@ async fn test_e2e_all_protocols_suite() {
             "TCP Transaction ID mismatch"
         );
         assert_ne!(resp_buf[2] & 0x80, 0, "TCP QR bit not set to response");
+        assert_blocked_answer(&resp_buf);
     }
 
     // ─── Test 3: DoT (DNS-over-TLS, RFC 7858) ──────────────────────────────────
     {
         let mut client_tls_cfg = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
         client_tls_cfg.alpn_protocols = vec![b"dot".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_cfg));
@@ -277,15 +304,14 @@ async fn test_e2e_all_protocols_suite() {
             "DoT Transaction ID mismatch"
         );
         assert_ne!(dot_resp_buf[2] & 0x80, 0, "DoT QR bit not set to response");
+        assert_blocked_answer(&dot_resp_buf);
     }
 
     // ─── Test 4: DoH (DNS-over-HTTPS / RFC 8484 wire & RFC 8427 JSON) ──────────
     {
-        let req_client = reqwest::Client::builder().build().unwrap();
-
         // 4a. Binary Wire POST /dns-query
         let doh_post_resp = req_client
-            .post(format!("http://127.0.0.1:{}/dns-query", doh_port))
+            .post(format!("https://127.0.0.1:{}/dns-query", doh_port))
             .header("Content-Type", "application/dns-message")
             .header("Accept", "application/dns-message")
             .body(query_wire.clone())
@@ -293,6 +319,7 @@ async fn test_e2e_all_protocols_suite() {
             .await
             .expect("DoH POST request failed");
         assert_eq!(doh_post_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(doh_post_resp.version(), http::Version::HTTP_2);
         assert_eq!(
             doh_post_resp
                 .headers()
@@ -301,16 +328,47 @@ async fn test_e2e_all_protocols_suite() {
             Some("application/dns-message")
         );
         let doh_bytes = doh_post_resp.bytes().await.unwrap();
+        assert_blocked_answer(doh_bytes.as_ref());
         assert_eq!(
             &doh_bytes[0..2],
             &query_wire[0..2],
             "DoH Transaction ID mismatch"
         );
 
+        for tag in ["e2e-phone", "e2e-tablet"] {
+            req_client
+                .post(format!("https://127.0.0.1:{doh_port}/dns-query"))
+                .header("Content-Type", "application/dns-message")
+                .header("X-Device-Id", tag)
+                .body(query_wire.clone())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let status: serde_json::Value = req_client
+            .get(format!("https://127.0.0.1:{doh_port}/api/status"))
+            .bearer_auth("test-master-key")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["ai"]["activeIps"], 1);
+        let devices = status["devices"].as_array().unwrap();
+        for tag in ["e2e-phone", "e2e-tablet"] {
+            let device = devices.iter().find(|device| device["id"] == tag).unwrap();
+            assert_eq!(device["ip"], "127.0.0.1");
+        }
+
         // 4b. REST JSON GET /resolve?name=...
         let doh_json_resp = req_client
             .get(format!(
-                "http://127.0.0.1:{}/resolve?name=e2e-blocked.test&type=A",
+                "https://127.0.0.1:{}/resolve?name=e2e-blocked.test&type=A",
                 doh_port
             ))
             .send()
@@ -318,18 +376,30 @@ async fn test_e2e_all_protocols_suite() {
             .expect("DoH JSON GET request failed");
         assert_eq!(doh_json_resp.status(), reqwest::StatusCode::OK);
         let json_val: serde_json::Value = doh_json_resp.json().await.unwrap();
-        assert!(json_val.get("Status").is_some());
+        assert_eq!(json_val["Status"], 0);
+        assert_eq!(json_val["Answer"][0]["data"], "0.0.0.0");
 
         // 4c. Telemetry endpoints (/health & /metrics)
         let health_resp = req_client
-            .get(format!("http://127.0.0.1:{}/health", doh_port))
+            .get(format!("https://127.0.0.1:{}/health", doh_port))
             .send()
             .await
             .expect("Health GET failed");
-        assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            health_resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        for (path, status) in [("/live", 200), ("/ready", 503)] {
+            let response = req_client
+                .get(format!("https://127.0.0.1:{doh_port}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+        }
 
         let metrics_resp = req_client
-            .get(format!("http://127.0.0.1:{}/metrics", doh_port))
+            .get(format!("https://127.0.0.1:{}/metrics", doh_port))
             .header("Authorization", "Bearer test-master-key")
             .send()
             .await
@@ -339,9 +409,10 @@ async fn test_e2e_all_protocols_suite() {
 
     // ─── Test 5: DoQ (DNS-over-QUIC, RFC 9250) ─────────────────────────────────
     {
+        let mut query_wire = query_wire.clone();
+        query_wire[..2].copy_from_slice(&[0, 0]);
         let mut doq_client_tls = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
         doq_client_tls.alpn_protocols = vec![b"doq".to_vec()];
         let doq_quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(doq_client_tls)
@@ -395,13 +466,13 @@ async fn test_e2e_all_protocols_suite() {
             "DoQ Transaction ID mismatch"
         );
         assert_ne!(doq_resp_wire[2] & 0x80, 0, "DoQ QR bit not set to response");
+        assert_blocked_answer(&doq_resp_wire);
     }
 
     // ─── Test 6: DoH3 (DNS-over-HTTP/3, RFC 9114 / RFC 8484) ───────────────────
     {
         let mut doh3_client_tls = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
         doh3_client_tls.alpn_protocols = vec![b"h3".to_vec()];
         let doh3_quic_client_cfg =
@@ -467,6 +538,27 @@ async fn test_e2e_all_protocols_suite() {
             "DoH3 Transaction ID mismatch"
         );
         assert_ne!(doh3_body[2] & 0x80, 0, "DoH3 QR bit not set to response");
+        assert_blocked_answer(&doh3_body);
+
+        let json_request = http::Request::builder()
+            .uri(format!(
+                "https://localhost:{doh3_port}/resolve?name=e2e-blocked.test&type=A"
+            ))
+            .body(())
+            .unwrap();
+        let mut json_stream = send_request.send_request(json_request).await.unwrap();
+        json_stream.finish().await.unwrap();
+        assert_eq!(
+            json_stream.recv_response().await.unwrap().status(),
+            http::StatusCode::OK
+        );
+        let mut json_body = Vec::new();
+        while let Some(mut chunk) = json_stream.recv_data().await.unwrap() {
+            use bytes::Buf;
+            json_body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        let json: serde_json::Value = serde_json::from_slice(&json_body).unwrap();
+        assert_eq!(json["Answer"][0]["data"], "0.0.0.0");
 
         let denied_request = http::Request::builder()
             .uri(format!("https://unlisted.e2e.test:{doh3_port}/dns-query"))
@@ -485,27 +577,42 @@ async fn test_e2e_all_protocols_suite() {
             .body(())
             .unwrap();
         let mut oversized_stream = send_request.send_request(oversized_request).await.unwrap();
-        oversized_stream.send_data(bytes::Bytes::from(vec![0; 4097])).await.unwrap();
+        oversized_stream
+            .send_data(bytes::Bytes::from(vec![0; 65536]))
+            .await
+            .unwrap();
         oversized_stream.finish().await.unwrap();
         assert_eq!(
             oversized_stream.recv_response().await.unwrap().status(),
             http::StatusCode::PAYLOAD_TOO_LARGE
         );
 
-        let admin_client = reqwest::Client::new();
-        let base_url = format!("http://127.0.0.1:{doh_port}");
-        let session = admin_client.post(format!("{base_url}/api/session"))
-            .bearer_auth("test-master-key").send().await.unwrap();
+        let admin_client = req_client.clone();
+        let base_url = format!("https://127.0.0.1:{doh_port}");
+        let session = admin_client
+            .post(format!("{base_url}/api/session"))
+            .bearer_auth("test-master-key")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(session.status(), reqwest::StatusCode::NO_CONTENT);
         let cookie = session.headers()["set-cookie"].to_str().unwrap();
         assert!(cookie.contains("HttpOnly; Secure; SameSite=Strict"));
         assert!(!cookie.contains("test-master-key"));
         let cookie = cookie.split(';').next().unwrap();
-        let dashboard = admin_client.get(format!("{base_url}/dashboard"))
-            .header("cookie", cookie).send().await.unwrap().text().await.unwrap();
+        let dashboard = admin_client
+            .get(format!("{base_url}/dashboard"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(!dashboard.contains("test-master-key"));
         for (csrf, status) in [(false, 401), (true, 200)] {
-            let mut request = admin_client.get(format!("{base_url}/api/system/update/runtime"))
+            let mut request = admin_client
+                .get(format!("{base_url}/api/system/update/runtime"))
                 .header("cookie", cookie);
             if csrf {
                 request = request.header("x-amardns-session", "1");
@@ -513,15 +620,18 @@ async fn test_e2e_all_protocols_suite() {
             assert_eq!(request.send().await.unwrap().status().as_u16(), status);
         }
 
-        let mode_url = format!("http://127.0.0.1:{doh_port}/api/settings/dns-mode");
+        let mode_url = format!("https://127.0.0.1:{doh_port}/api/settings/dns-mode");
         for (mode, status) in [
             ("private", reqwest::StatusCode::OK),
             ("unknown", reqwest::StatusCode::BAD_REQUEST),
         ] {
-            let response = admin_client.post(&mode_url)
+            let response = admin_client
+                .post(&mode_url)
                 .bearer_auth("test-master-key")
                 .json(&serde_json::json!({ "mode": mode }))
-                .send().await.unwrap();
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), status);
         }
         for (token, expected) in [
@@ -530,12 +640,19 @@ async fn test_e2e_all_protocols_suite() {
         ] {
             let mut request = http::Request::builder()
                 .method(http::Method::POST)
+                .header("content-type", "application/dns-message")
                 .uri(format!("https://localhost:{doh3_port}/dns-query"));
             if let Some(token) = token {
                 request = request.header("authorization", token);
             }
-            let mut stream = send_request.send_request(request.body(()).unwrap()).await.unwrap();
-            stream.send_data(bytes::Bytes::from(query_wire.clone())).await.unwrap();
+            let mut stream = send_request
+                .send_request(request.body(()).unwrap())
+                .await
+                .unwrap();
+            stream
+                .send_data(bytes::Bytes::from(query_wire.clone()))
+                .await
+                .unwrap();
             stream.finish().await.unwrap();
             let response = stream.recv_response().await.unwrap();
             assert_eq!(response.status(), expected);
@@ -546,13 +663,28 @@ async fn test_e2e_all_protocols_suite() {
     }
 
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.send_to(&query_wire, ("127.0.0.1", udp_port)).await.unwrap();
+    socket
+        .send_to(&query_wire, ("127.0.0.1", udp_port))
+        .await
+        .unwrap();
     let mut reply = [0u8; 512];
     let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut reply))
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert!(len >= 12);
     assert_eq!(reply[3] & 0x0f, 5, "Private mode must refuse plain DNS");
 
     // Clean teardown across all servers
     state.trigger_shutdown();
+    drop(req_client);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+        doq_task.await.unwrap().unwrap();
+        doh3_task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("listeners must shut down");
 }

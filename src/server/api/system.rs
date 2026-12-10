@@ -62,26 +62,11 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(get_facebook_block_key).post(set_facebook_block_key),
         )
         // Instant Shield (Dynamic Zero-Delay Blocklist)
-        .route(
-            "/api/instant-block",
-            get(get_instant_block),
-        )
-        .route(
-            "/api/instant-block/",
-            get(get_instant_block),
-        )
-        .route(
-            "/api/instant-block/{key}",
-            get(get_instant_block_key),
-        )
-        .route(
-            "/api/instant-block/toggle",
-            post(toggle_instant_block),
-        )
-        .route(
-            "/api/instant-block/toggle/",
-            post(toggle_instant_block),
-        )
+        .route("/api/instant-block", get(get_instant_block))
+        .route("/api/instant-block/", get(get_instant_block))
+        .route("/api/instant-block/{key}", get(get_instant_block_key))
+        .route("/api/instant-block/toggle", post(toggle_instant_block))
+        .route("/api/instant-block/toggle/", post(toggle_instant_block))
         .route(
             "/api/instant-block/toggle/{key}",
             post(toggle_instant_block_key),
@@ -98,14 +83,8 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/instant-block/sources/{key}",
             post(save_instant_block_sources_key),
         )
-        .route(
-            "/api/instant-block/sync",
-            post(sync_instant_block_sources),
-        )
-        .route(
-            "/api/instant-block/sync/",
-            post(sync_instant_block_sources),
-        )
+        .route("/api/instant-block/sync", post(sync_instant_block_sources))
+        .route("/api/instant-block/sync/", post(sync_instant_block_sources))
         .route(
             "/api/instant-block/sync/{key}",
             post(sync_instant_block_sources_key),
@@ -336,9 +315,12 @@ pub async fn handle_set_blocking(
     if !auth.is_admin() {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "ok": false, "error": "Forbidden: Blocking can only be toggled with the Master Key" }))).into_response();
     }
-    state
-        .blocking_enabled
-        .store(payload.enabled, Ordering::Relaxed);
+    if let Err(e) = state
+        .wal
+        .set_flag("blocking", &state.blocking_enabled, payload.enabled)
+    {
+        return super::rules::persistence_error(e);
+    }
     state.log_action(
         "blocking_toggled",
         if payload.enabled {
@@ -347,7 +329,16 @@ pub async fn handle_set_blocking(
             "disabled"
         },
     );
-    Json(serde_json::json!({ "ok": true, "blockingEnabled": payload.enabled })).into_response()
+    let peer_error = super::broadcast_peer_sync(
+        headers,
+        &state.config,
+        reqwest::Method::POST,
+        "/api/settings/blocking",
+        Some(serde_json::json!({"enabled": payload.enabled})),
+    )
+    .await
+    .err();
+    Json(serde_json::json!({"peerError": peer_error, "ok": true, "blockingEnabled": payload.enabled })).into_response()
 }
 
 pub async fn get_facebook_block(
@@ -435,7 +426,8 @@ pub async fn handle_get_instant_block(
     }
     let sources = state.instant_block_sources.read().join("\n");
     let sources_cnt = state.instant_block_sources.read().len();
-    let rules_cnt = state.instant_block_domains.read().len() + state.instant_block_wildcards.read().len();
+    let rules_cnt =
+        state.instant_block_domains.read().len() + state.instant_block_wildcards.read().len();
     let enabled = state.instant_block_enabled.load(Ordering::Relaxed);
     Json(serde_json::json!({
         "ok": true,
@@ -478,16 +470,19 @@ pub async fn handle_toggle_instant_block(
         )
             .into_response();
     }
-    if let Err(error) = state.wal.append_instant_block_state(payload.enabled) {
-        return super::rules::persistence_error(error);
+    {
+        static INSTANT_SETTINGS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = INSTANT_SETTINGS.lock();
+        if let Err(error) = state.wal.append_instant_block_state(payload.enabled) {
+            return super::rules::persistence_error(error);
+        }
+        state
+            .instant_block_enabled
+            .store(payload.enabled, Ordering::Release);
+        state
+            .block_facebook
+            .store(payload.enabled, Ordering::Release);
     }
-    state
-        .instant_block_enabled
-        .store(payload.enabled, Ordering::Relaxed);
-    state
-        .block_facebook
-        .store(payload.enabled, Ordering::Relaxed);
-
     // Industrial-grade rule execution: Flush all caches immediately and reload feeds/rules
     // to prevent any collision between active/released rules and stale cache entries.
     state.flush_all_caches().await;
@@ -495,9 +490,23 @@ pub async fn handle_toggle_instant_block(
 
     state.log_action(
         "instant_block_toggled",
-        if payload.enabled { "enabled" } else { "disabled" },
+        if payload.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
     );
-    Json(serde_json::json!({ "ok": true, "enabled": payload.enabled })).into_response()
+    let peer_error = super::broadcast_peer_sync(
+        headers,
+        &state.config,
+        reqwest::Method::POST,
+        "/api/instant-block/toggle",
+        Some(serde_json::json!({"enabled": payload.enabled})),
+    )
+    .await
+    .err();
+    Json(serde_json::json!({"peerError": peer_error, "ok": true, "enabled": payload.enabled }))
+        .into_response()
 }
 
 pub async fn save_instant_block_sources(
@@ -531,6 +540,13 @@ pub async fn handle_save_instant_block_sources(
         )
             .into_response();
     }
+    if payload.sources.len() > 256 * 1024 || payload.sources.lines().take(2049).count() > 2048 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"ok": false, "error": "Too many Instant Blocker sources"})),
+        )
+            .into_response();
+    }
     let lines: Vec<String> = payload
         .sources
         .lines()
@@ -539,7 +555,13 @@ pub async fn handle_save_instant_block_sources(
         .collect();
     let (sources_cnt, rules_cnt) = match state.compile_instant_blocklist(lines, true).await {
         Ok(counts) => counts,
-        Err(error) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"ok": false, "error": error}))).into_response(),
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response();
+        }
     };
     state.flush_all_caches().await;
     state.trigger_background_feed_sync();
@@ -547,8 +569,17 @@ pub async fn handle_save_instant_block_sources(
         "instant_block_sources_updated",
         &format!("{} sources, {} rules compiled", sources_cnt, rules_cnt),
     );
+    let peer_error = super::broadcast_peer_sync(
+        headers,
+        &state.config,
+        reqwest::Method::POST,
+        "/api/instant-block/sources",
+        Some(serde_json::json!({"sources": payload.sources})),
+    )
+    .await
+    .err();
     Json(serde_json::json!({
-        "ok": true,
+        "peerError": peer_error, "ok": true,
         "sourcesCount": sources_cnt,
         "rulesCount": rules_cnt,
     }))
@@ -579,14 +610,25 @@ pub async fn handle_sync_instant_block_sources(
     if !auth.is_admin() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false, "error": "Forbidden: Sync requires Master Key" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "Forbidden: Sync requires Master Key" }),
+            ),
         )
             .into_response();
     }
     let current_sources = state.instant_block_sources.read().clone();
-    let (sources_cnt, rules_cnt) = match state.compile_instant_blocklist(current_sources, false).await {
+    let (sources_cnt, rules_cnt) = match state
+        .compile_instant_blocklist(current_sources, false)
+        .await
+    {
         Ok(counts) => counts,
-        Err(error) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"ok": false, "error": error}))).into_response(),
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response();
+        }
     };
     state.flush_all_caches().await;
     state.trigger_background_feed_sync();
@@ -622,7 +664,9 @@ pub async fn handle_clear_instant_block_sources(
     if !auth.is_admin() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false, "error": "Forbidden: Clear requires Master Key" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "Forbidden: Clear requires Master Key" }),
+            ),
         )
             .into_response();
     }
@@ -669,29 +713,23 @@ pub async fn handle_system_reboot(
             .into_response();
     }
 
+    let operation = match process_change() {
+        Ok(guard) => guard,
+        Err(e) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+    };
     state.log_action("system_reboot", "admin_api");
     state.flush_all_caches().await;
-    state.wal.compact();
+    if let Err(error) = state.wal.compact() {
+        return super::rules::persistence_error(error);
+    }
 
-    let state_c = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let _ = state_c.shutdown_tx.send(true);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        #[cfg(unix)]
-        {
-            if let Ok(current_exe) = std::env::current_exe() {
-                use std::os::unix::process::CommandExt;
-                let _ = std::process::Command::new(current_exe)
-                    .args(std::env::args().skip(1))
-                    .envs(std::env::vars())
-                    .env("AMARDNS_EXEC_GUARD", "1")
-                    .exec();
-            }
-        }
-        std::process::exit(0);
-    });
+    crate::factory_reset::restart_after_response(operation);
 
     Json(serde_json::json!({
         "ok": true,
@@ -768,9 +806,24 @@ pub async fn handle_set_dns_mode(
         }
     };
     let is_private = clean_mode == "private";
-    state.is_private_mode.store(is_private, Ordering::Relaxed);
+    if let Err(e) = state
+        .wal
+        .set_flag("private", &state.is_private_mode, is_private)
+    {
+        return super::rules::persistence_error(e);
+    }
     state.log_action("dns_mode_changed", &clean_mode);
-    Json(serde_json::json!({ "ok": true, "dnsMode": clean_mode })).into_response()
+    let peer_error = super::broadcast_peer_sync(
+        headers,
+        &state.config,
+        reqwest::Method::POST,
+        "/api/settings/dns-mode",
+        Some(serde_json::json!({"mode": clean_mode})),
+    )
+    .await
+    .err();
+    Json(serde_json::json!({"peerError": peer_error, "ok": true, "dnsMode": clean_mode }))
+        .into_response()
 }
 
 // ── Upstreams Handlers ──────────────────────────────────────────────────────
@@ -980,6 +1033,16 @@ pub async fn handle_nuclear_wipe(
             .into_response();
     }
 
+    let operation = match process_change() {
+        Ok(guard) => guard,
+        Err(e) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+    };
     let is_peer_sync = headers.get("x-peer-sync").is_some_and(|value| value == "1");
     if !is_peer_sync {
         let mut expected = state.factory_reset_token.lock();
@@ -1011,18 +1074,23 @@ pub async fn handle_nuclear_wipe(
         } else {
             schedule_fly_peer_resets(&state.config).await.err()
         };
-        crate::factory_reset::restart_after_response();
+        crate::factory_reset::restart_after_response(operation);
         Ok::<_, std::io::Error>(peer_error)
     });
 
-    let peer_error = match reset.await.map_err(std::io::Error::other).and_then(|result| result) {
+    let peer_error = match reset
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+    {
         Ok(peer_error) => peer_error,
         Err(error) => {
             tracing::error!("[factory-reset] Could not record reset: {error}");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "ok": false, "error": "Could not record factory reset" })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -1035,61 +1103,20 @@ pub async fn handle_nuclear_wipe(
             "peerError": peer_error,
             "machineId": std::env::var("FLY_MACHINE_ID").ok()
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
 async fn schedule_fly_peer_resets(config: &crate::config::Config) -> Result<(), String> {
-    let Ok(app_name) = std::env::var("FLY_APP_NAME") else {
-        return Ok(());
-    };
-    let own_ip: std::net::IpAddr = std::env::var("FLY_PRIVATE_IP")
-        .ok().and_then(|address| address.parse().ok())
-        .ok_or("Cannot identify this Fly Machine's private IP")?;
-    let host = format!("{app_name}.internal");
-    let peers = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((host.as_str(), config.port)),
-    ).await.map_err(|_| "Timed out discovering running Fly Machines")?
-        .map_err(|error| format!("Could not discover running Fly Machines: {error}"))?;
-    let peers: std::collections::HashSet<_> = peers.filter(|address| {
-        address.is_ipv6() && address.ip() != own_ip
-    }).collect();
-    if peers.is_empty() {
-        return Ok(());
-    }
-
-    let scheme = if config.is_tls_enabled() { "https" } else { "http" };
-    let client = crate::http_client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build().map_err(|error| error.to_string())?;
-    let mut requests = tokio::task::JoinSet::new();
-    for peer in peers {
-        let request = client
-            .post(format!("{scheme}://{peer}/api/nuclear-wipe"))
-            .header("x-peer-sync", "1")
-            .bearer_auth(&config.dns_master_key)
-            .json(&serde_json::json!({ "confirm": "NUCLEAR_WIPE_CONFIRMED" }));
-        requests.spawn(async move {
-            let result = request.send().await;
-            if !result.as_ref().is_ok_and(|response| response.status() == StatusCode::ACCEPTED) {
-                tracing::warn!("[factory-reset] Fly peer {peer} did not acknowledge a restart reset");
-                return false;
-            }
-            true
-        });
-    }
-    let mut failed = 0;
-    while let Some(result) = requests.join_next().await {
-        if !matches!(result, Ok(true)) {
-            failed += 1;
-        }
-    }
-    if failed > 0 {
-        return Err(format!("{failed} running Fly Machine(s) did not acknowledge the reset"));
-    }
-    Ok(())
+    super::broadcast_peer_sync(
+        &HeaderMap::new(),
+        config,
+        reqwest::Method::POST,
+        "/api/nuclear-wipe",
+        Some(serde_json::json!({"confirm": "NUCLEAR_WIPE_CONFIRMED"})),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn get_nuke_token(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1121,7 +1148,10 @@ pub async fn handle_get_nuke_token(
     if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    let token = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let token = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let expiry = std::time::Instant::now() + std::time::Duration::from_secs(300);
     *state.factory_reset_token.lock() = Some((token.clone(), expiry));
     (
@@ -1132,39 +1162,24 @@ pub async fn handle_get_nuke_token(
             "expiresIn": "5m",
             "machineId": std::env::var("FLY_MACHINE_ID").ok()
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
-fn parse_ttl(raw: &str, default_secs: u64) -> u64 {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return default_secs;
-    }
-    if let Some(num_str) = s.strip_suffix('s') {
-        num_str.parse().unwrap_or(default_secs)
-    } else if let Some(num_str) = s.strip_suffix('m') {
-        num_str
-            .parse::<u64>()
-            .map(|n| n * 60)
-            .unwrap_or(default_secs)
-    } else if let Some(num_str) = s.strip_suffix('h') {
-        num_str
-            .parse::<u64>()
-            .map(|n| n * 3600)
-            .unwrap_or(default_secs)
-    } else if let Some(num_str) = s.strip_suffix('d') {
-        num_str
-            .parse::<u64>()
-            .map(|n| n * 86400)
-            .unwrap_or(default_secs)
-    } else if let Some(num_str) = s.strip_suffix('w') {
-        num_str
-            .parse::<u64>()
-            .map(|n| n * 604800)
-            .unwrap_or(default_secs)
-    } else {
-        s.parse().unwrap_or(default_secs)
-    }
+fn parse_ttl(raw: &str) -> Option<u64> {
+    let value = raw.trim().to_ascii_lowercase();
+    let (number, multiplier) = match value.as_bytes().last()? {
+        b's' => (&value[..value.len() - 1], 1),
+        b'm' => (&value[..value.len() - 1], 60),
+        b'h' => (&value[..value.len() - 1], 3600),
+        b'd' => (&value[..value.len() - 1], 86400),
+        b'w' => (&value[..value.len() - 1], 604800),
+        _ => (value.as_str(), 1),
+    };
+    let seconds = number.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    (60..=u64::from(u32::MAX))
+        .contains(&seconds)
+        .then_some(seconds)
 }
 
 pub async fn get_token(
@@ -1204,12 +1219,26 @@ pub async fn handle_get_token(
 
     let target_path = params.get("path").map(|s| s.as_str()).unwrap_or("/");
     let raw_ttl = params.get("ttl").map(|s| s.as_str()).unwrap_or("1d");
-    let ttl_seconds = parse_ttl(raw_ttl, 86400);
+    let Some(ttl_seconds) = parse_ttl(raw_ttl) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error":"Invalid token lifetime (minimum 60 seconds)"}))).into_response();
+    };
+    if !target_path.starts_with('/')
+        || target_path.starts_with("//")
+        || target_path.len() > 512
+        || target_path.contains(['?', '#'])
+        || target_path.parse::<http::uri::PathAndQuery>().is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error":"Expected an absolute application path"})),
+        )
+            .into_response();
+    }
     let token = generate_hmac_token(&state.config.dns_token_secret, target_path, ttl_seconds);
-    let full_path = if target_path == "/" {
-        format!("/{}", token)
-    } else {
-        format!("{}/{}", target_path.trim_end_matches('/'), token)
+    let full_path = match target_path {
+        "/" | "/dashboard" => format!("/{token}"),
+        "/dns-query" | "/resolve" => format!("{target_path}?token={token}"),
+        path => format!("{}/{token}", path.trim_end_matches('/')),
     };
 
     Json(serde_json::json!({
@@ -1428,10 +1457,22 @@ pub async fn handle_set_ttl_guard(
         )
             .into_response();
     }
-    state
-        .ttl_guard_enabled
-        .store(body.enabled, Ordering::Relaxed);
-    Json(serde_json::json!({
+    if let Err(e) = state
+        .wal
+        .set_flag("ttl-guard", &state.ttl_guard_enabled, body.enabled)
+    {
+        return super::rules::persistence_error(e);
+    }
+    let peer_error = super::broadcast_peer_sync(
+        headers,
+        &state.config,
+        reqwest::Method::POST,
+        "/api/settings/ttl-guard",
+        Some(serde_json::json!({"enabled": body.enabled})),
+    )
+    .await
+    .err();
+    Json(serde_json::json!({"peerError": peer_error,
         "ok": true,
         "ttlGuardEnabled": body.enabled,
         "message": if body.enabled { "TTL Guard enabled — fast-flux/DGA protection active" } else { "TTL Guard disabled" }
@@ -1440,7 +1481,7 @@ pub async fn handle_set_ttl_guard(
 
 // ── Feature 8: SSE Real-Time Log Stream ──────────────────────────────────────
 
-pub fn build_logs_stream(state: Arc<AppState>) -> Response {
+fn build_logs_stream(state: Arc<AppState>, key: Option<String>, headers: HeaderMap) -> Response {
     let mut rx = state.log_broadcaster.subscribe();
     let mut shutdown_rx = state.shutdown_rx.clone();
 
@@ -1458,6 +1499,7 @@ pub fn build_logs_stream(state: Arc<AppState>) -> Response {
                 msg = tokio::time::timeout(std::time::Duration::from_secs(25), rx.recv()) => {
                     match msg {
                         Ok(Ok(m)) => {
+                            if !check_auth(&state, key.as_deref(), &headers, "/api/logs/stream").is_view_or_admin() { break; }
                             let sse = format!("data: {}\n\n", m);
                             yield Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(sse));
                         }
@@ -1466,6 +1508,7 @@ pub fn build_logs_stream(state: Arc<AppState>) -> Response {
                         }
                         Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                         Err(_) => {
+                            if !check_auth(&state, key.as_deref(), &headers, "/api/logs/stream").is_view_or_admin() { break; }
                             yield Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(": keepalive\n\n"));
                         }
                     }
@@ -1495,7 +1538,7 @@ pub async fn logs_stream_handler(
         )
             .into_response();
     }
-    build_logs_stream(state)
+    build_logs_stream(state, None, headers)
 }
 
 pub async fn logs_stream_handler_key(
@@ -1511,7 +1554,7 @@ pub async fn logs_stream_handler_key(
         )
             .into_response();
     }
-    build_logs_stream(state)
+    build_logs_stream(state, Some(key), headers)
 }
 
 // ── Feature 11+13: Cache Stats & Volatile Domains ────────────────────────────
@@ -1686,6 +1729,25 @@ pub async fn self_rollback_key_handler(
     handle_self_rollback(&state, Some(&key), &headers).await
 }
 
+pub(super) fn release_update_available(release: &serde_json::Value) -> bool {
+    if release["assets"]
+        .as_array()
+        .and_then(|assets| signed_release_binary_name(assets, cfg!(target_arch = "aarch64")))
+        .is_none()
+    {
+        return false;
+    }
+    let Some(latest) = release["tag_name"].as_str().and_then(release_version_tuple) else {
+        return false;
+    };
+    let current = release_version_tuple(env!("CARGO_PKG_VERSION"));
+    Some(latest) > current
+        || (Some(latest) == current
+            && release_asset_sha256(release, cfg!(target_arch = "aarch64"))
+                .zip(running_sha256())
+                .is_some_and(|(latest, running)| latest != running))
+}
+
 async fn handle_self_update_check(
     state: &Arc<AppState>,
     key: Option<&str>,
@@ -1720,12 +1782,7 @@ async fn handle_self_update_check(
     match fetch_release_metadata(&client, "/releases/latest").await {
         Ok(json) => {
             let tag = json["tag_name"].as_str().unwrap_or("unknown");
-            let latest_version = release_version_tuple(tag);
-            let embedded_version = release_version_tuple(current_version);
-            let latest_digest = release_asset_sha256(&json, cfg!(target_arch = "aarch64"));
-            let has_update = latest_version > embedded_version
-                || (latest_version == embedded_version
-                    && latest_digest.zip(running_sha256()).is_some_and(|(latest, running)| latest != running));
+            let has_update = release_update_available(&json);
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1735,8 +1792,8 @@ async fn handle_self_update_check(
                     "running_sha256": running_sha256(),
                     "latest_version": tag,
                     "update_available": has_update,
-                    "running_software": "/amardns",
-                    "has_backup": std::path::Path::new("/amardns.bak").exists(),
+                    "running_software": active_software(),
+                    "has_backup": backup_software().is_file(),
                     "local_binaries": list_software_binaries(),
                     "html_url": json["html_url"].as_str().unwrap_or("")
                 })),
@@ -1786,8 +1843,11 @@ async fn handle_self_update_releases(
 
 fn process_epoch() -> &'static str {
     static EPOCH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_nanos().to_string()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string()
     });
     EPOCH.as_str()
 }
@@ -1801,7 +1861,8 @@ async fn update_runtime(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         "running_build_tag": running_build_tag(),
         "running_sha256": running_sha256(),
         "process_epoch": process_epoch(),
-    })).into_response()
+    }))
+    .into_response()
 }
 
 async fn handle_self_update(
@@ -1923,9 +1984,9 @@ async fn handle_software_list(
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
-            "running": "/amardns",
-            "fallback": "/amardns.bak",
-            "has_fallback": std::path::Path::new("/amardns.bak").exists(),
+            "running": active_software(),
+            "fallback": backup_software(),
+            "has_fallback": backup_software().is_file(),
             "count": binaries.len(),
             "binaries": binaries,
         })),
@@ -2072,10 +2133,13 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
                 };
 
                 // Only consider amardns binaries and backups
-                let archive_version = file_name.strip_prefix("amardns-")
+                let archive_version = file_name
+                    .strip_prefix("amardns-")
                     .filter(|version| release_version_tuple(version).is_some());
-                if !matches!(file_name.as_str(), "amardns" | "amardns.bak" | "amardns.download")
-                    && archive_version.is_none()
+                if !matches!(
+                    file_name.as_str(),
+                    "amardns" | "amardns.bak" | "amardns.download"
+                ) && archive_version.is_none()
                 {
                     continue;
                 }
@@ -2128,13 +2192,13 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
                     Err(_) => ("unknown".to_string(), "unknown".to_string()),
                 };
 
-                let (status, version) = if path_str == "/amardns" {
+                let (status, version) = if path == active_software() {
                     ("ACTIVE / RUNNING", current_pkg_version.clone())
                 } else if file_name == "amardns.bak" {
                     ("BACKUP / FALLBACK", "backup".to_string())
                 } else if let Some(version) = archive_version {
                     ("ARCHIVED", format!("v{}", version.trim_start_matches('v')))
-                } else if path_str == "/data/amardns" {
+                } else if file_name == "amardns" {
                     ("PERSISTENT", "persistent".to_string())
                 } else {
                     ("STAGED / TEMP", "temp".to_string())
@@ -2179,272 +2243,278 @@ pub fn list_software_binaries() -> Vec<SoftwareBinaryInfo> {
 static BINARY_CHANGE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
-pub async fn perform_rollback() -> Result<InstalledUpdate, String> {
-    let operation = BINARY_CHANGE.clone().try_lock_owned()
-        .map_err(|_| "Another binary update or rollback is in progress".to_string())?;
-
-    let active_bin = std::path::Path::new("/amardns");
-    let backup_bin = std::path::Path::new("/amardns.bak");
-
-    // 1. Locate backup or best fallback candidate
-    let fallback_source = if backup_bin.is_file() {
-        backup_bin.to_path_buf()
+fn ota_directory() -> &'static std::path::Path {
+    let data = std::path::Path::new("/data");
+    if data.is_dir() {
+        data
     } else {
-        // Search for newest /amardns-* archive
-        let mut archives: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/") {
-            for e in entries.flatten() {
-                let p = e.path();
-                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                    if n.starts_with("amardns-") && p.is_file() {
-                        archives.push(p);
-                    }
-                }
-            }
-        }
-        archives.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        archives.reverse();
-        archives.into_iter().next().ok_or_else(|| {
-            "No backup binary found at /amardns.bak or /amardns-* to roll back to.".to_string()
-        })?
-    };
-
-    // 2. Read version of active binary to archive it as /amardns-<version_number>
-    let current_version = env!("CARGO_PKG_VERSION").trim_start_matches('v');
-    let archive_path = format!("/amardns-{}", current_version);
-
-    let staged = StagedBinary(std::path::PathBuf::from(format!("/amardns.rollback-{}", unique_stage_suffix())));
-    let data = std::fs::read(&fallback_source)
-        .map_err(|error| format!("Could not read rollback candidate: {error}"))?;
-    stage_binary_file(&staged.0, &data, true)?;
-    let restored_version = probe_installed_version(&staged.0).await?;
-
-    if active_bin.is_file() {
-        archive_binary(active_bin, std::path::Path::new(&archive_path))
-            .map_err(|error| format!("Could not archive current binary: {error}"))?;
+        std::path::Path::new("/")
     }
-    for path in ["/data/amardns", "/data/amardns.sig"] {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Could not clear persistent update {path}: {error}")),
-        }
+}
+
+pub(super) fn active_software() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| ota_directory().join("amardns"))
+}
+
+pub(super) fn backup_software() -> std::path::PathBuf {
+    ota_directory().join("amardns.bak")
+}
+
+pub(super) fn process_change() -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    BINARY_CHANGE
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "Another binary or restart operation is in progress".into())
+}
+
+fn binary_change() -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    if std::env::var("DISABLE_IN_PLACE_UPDATES")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return Err("In-place software changes are disabled for this deployment".into());
     }
-    std::fs::rename(&staged.0, active_bin)
-        .map_err(|error| format!("Could not restore rollback binary: {error}"))?;
+    process_change()
+}
 
-    let source_display = fallback_source.to_string_lossy().to_string();
-    tracing::info!(
-        "[system] Rollback complete: /amardns restored from {}. Previous active binary archived as {}. Triggering in-place execve...",
-        source_display,
-        archive_path
-    );
+fn signature_path(path: &std::path::Path, pending: bool) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(if pending { ".sig.pending" } else { ".sig" });
+    name.into()
+}
 
-    // 4. Trigger in-place execve restart into /amardns
-    tokio::spawn(async move {
-        let _operation = operation;
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        tracing::info!("[system] Rollback: in-place restart into /amardns via execve...");
-        #[cfg(unix)]
+fn read_bounded_file(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= limit as u64) {
+        return Err(format!("Missing or invalid file {}", path.display()));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
+    {
+        return Err(format!("Invalid software file {}", path.display()));
+    }
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > limit {
+        return Err(format!(
+            "Software file exceeds size limit: {}",
+            path.display()
+        ));
+    }
+    Ok(data)
+}
+
+fn signed_binary(path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    signed_binary_with_key(path, None)
+}
+
+fn signed_binary_with_key(
+    path: &std::path::Path,
+    key: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let bytes = read_bounded_file(path, MAX_RELEASE_BINARY_BYTES)?;
+    let digest = sha256_hex(&bytes);
+    for pending in [false, true] {
+        if let Ok(signature) =
+            read_bounded_file(&signature_path(path, pending), MAX_RELEASE_SIGNATURE_BYTES)
+            && verify_release_signature(&bytes, &digest, &signature, key).is_ok()
         {
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new("/amardns")
-                .args(std::env::args().skip(1))
-                .envs(std::env::vars())
-                .env("AMARDNS_EXEC_GUARD", "1")
-                .exec();
-            tracing::error!("[system] In-place execve to /amardns failed: {}", err);
-            std::process::exit(1);
+            return Ok((bytes, signature));
         }
-        #[cfg(not(unix))]
-        std::process::exit(0);
-    });
+    }
+    Err(format!(
+        "No matching release signature for {}",
+        path.display()
+    ))
+}
 
+fn sync_directory(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    std::fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// At every crash boundary the active executable matches either its current or pending signature.
+fn install_signed_pair(path: &std::path::Path, bytes: &[u8], sig: &[u8]) -> Result<(), String> {
+    install_signed_pair_with_key(path, bytes, sig, None)
+}
+
+fn install_signed_pair_with_key(
+    path: &std::path::Path,
+    bytes: &[u8],
+    sig: &[u8],
+    key: Option<&[u8]>,
+) -> Result<(), String> {
+    verify_release_signature(bytes, &sha256_hex(bytes), sig, key)?;
+    let dir = path.parent().ok_or("Invalid binary destination")?;
+    let signature = signature_path(path, false);
+    let pending = signature_path(path, true);
+    if pending.exists() && path.is_file() {
+        let (old, previous_signature) = signed_binary_with_key(path, key)?;
+        drop(old);
+        let recovery =
+            StagedBinary(dir.join(format!(".amardns-receipt-{}", unique_stage_suffix())));
+        stage_binary_file(&recovery.0, &previous_signature, false)?;
+        std::fs::rename(&recovery.0, &signature).map_err(|e| e.to_string())?;
+        sync_directory(dir)?;
+    }
+    let staged = StagedBinary(dir.join(format!(".amardns-install-{}", unique_stage_suffix())));
+    let receipt = StagedBinary(dir.join(format!(".amardns-signature-{}", unique_stage_suffix())));
+    stage_binary_file(&staged.0, bytes, true)?;
+    stage_binary_file(&receipt.0, sig, false)?;
+    std::fs::rename(&receipt.0, &pending).map_err(|e| e.to_string())?;
+    sync_directory(dir)?;
+    std::fs::rename(&staged.0, path).map_err(|e| e.to_string())?;
+    sync_directory(dir)?;
+    std::fs::rename(&pending, &signature).map_err(|e| e.to_string())?;
+    sync_directory(dir)
+}
+
+fn archive_name(name: &str) -> bool {
+    name.strip_prefix("amardns-")
+        .is_some_and(|version| release_version_tuple(version).is_some())
+}
+
+fn recovery_candidates(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name().to_str().is_some_and(archive_name)
+        })
+        .map(|e| e.path())
+        .collect();
+    candidates.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    let backup = dir.join("amardns.bak");
+    if backup.is_file() {
+        candidates.insert(0, backup);
+    }
+    candidates
+}
+
+pub async fn perform_rollback() -> Result<InstalledUpdate, String> {
+    let operation = binary_change()?;
+    let dir = ota_directory();
+    let target = dir.join("amardns");
+    let db_path = crate::config::Config::from_env().db_path;
+    let candidates = recovery_candidates(dir).into_iter().chain(
+        (dir != std::path::Path::new("/"))
+            .then(|| recovery_candidates(std::path::Path::new("/")))
+            .into_iter()
+            .flatten(),
+    );
+    let mut reason = "No different signed rollback candidate is available".to_owned();
+    let mut selected = None;
+    for candidate in candidates {
+        let Ok((bytes, signature)) = signed_binary(&candidate) else {
+            continue;
+        };
+        if running_sha256() == Some(sha256_hex(&bytes).as_str()) {
+            continue;
+        }
+        let staged = StagedBinary(dir.join(format!(".amardns-probe-{}", unique_stage_suffix())));
+        stage_binary_file(&staged.0, &bytes, true)?;
+        match probe_installed_version(&staged.0, &db_path).await {
+            Ok(version) => {
+                selected = Some((bytes, signature, version));
+                break;
+            }
+            Err(error) => reason = error,
+        }
+    }
+    let (bytes, signature, version) = selected.ok_or(reason)?;
+    if let Ok((old, receipt)) = signed_binary(&active_software()) {
+        let archive = dir.join(format!("amardns-{}", env!("CARGO_PKG_VERSION")));
+        install_signed_pair(&archive, &old, &receipt)?;
+    }
+    install_signed_pair(&target, &bytes, &signature)?;
+    restart_installed(target, operation);
     Ok(InstalledUpdate {
-        message: format!("Restored {source_display} to /amardns. In-place restart triggered."),
-        version: restored_version,
-        sha256: sha256_hex(&data),
+        version,
+        sha256: sha256_hex(&bytes),
+        message: "Signed rollback installed; restarting".into(),
     })
 }
 
-/// Removes a software binary or version archive.
-/// Discovers recovery candidates from a directory, prioritizing the newest local /amardns-* archive,
-/// then /amardns.bak fallback.
-pub fn find_recovery_candidate(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                if n.starts_with("amardns-") && p.is_file() {
-                    candidates.push(p);
-                }
-            }
-        }
+fn software_path(input: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Component, Path};
+    if input.is_empty() {
+        return Err("Specify binary to remove".into());
     }
-    candidates.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    candidates.reverse();
-
-    if let Some(cand) = candidates.first() {
-        Some(cand.clone())
-    } else {
-        let backup = dir.join("amardns.bak");
-        if backup.is_file() { Some(backup) } else { None }
+    let path = Path::new(input);
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err("Security restriction: path traversal".into());
     }
-}
-
-/// SAFETY WATCHDOG: If the running software (/amardns) is removed,
-/// immediately restores from the newest local version or /amardns.bak and restarts.
-pub async fn remove_software_binary(target_name: &str) -> Result<String, String> {
-    let clean = target_name.trim();
-    if clean.is_empty() {
-        return Err("Specify binary to remove (e.g. 'amardns.bak', 'amardns-1.0.10')".to_string());
-    }
-
-    if clean.contains("..") {
-        return Err(
-            "Security restriction: path traversal sequences ('..') are strictly disallowed."
-                .to_string(),
-        );
-    }
-
-    let target_path = if clean.starts_with('/') {
-        std::path::PathBuf::from(clean)
-    } else {
-        std::path::PathBuf::from(format!("/{}", clean))
-    };
-
-    let file_name = target_path
+    let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if !file_name.starts_with("amardns") {
-        return Err(format!(
-            "Security restriction: can only remove AmarDNS software binaries (must begin with 'amardns'), rejected '{}'",
-            file_name
-        ));
+        .ok_or("Invalid software name")?;
+    if name != "amardns.bak" && !archive_name(name) && name != "amardns.download" {
+        return Err("Security restriction: only a backup or version archive may be deleted".into());
     }
-
-    if !target_path.exists() {
-        let rel_path = std::path::Path::new(clean);
-        if !rel_path.exists() {
-            return Err(format!("File '{}' not found.", target_path.display()));
-        }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(ota_directory());
+    if dir != Path::new("/") && dir != Path::new("/data") {
+        return Err("Security restriction: unsupported software directory".into());
     }
-
-    let target_str = target_path.to_string_lossy().to_string();
-
-    // Check if user is removing the active running binary /amardns
-    if target_str == "/amardns" {
-        tracing::warn!(
-            "[watchdog] Active software /amardns was targeted for removal! Engaging safety watchdog recovery..."
-        );
-        let _ = std::fs::remove_file(&target_path);
-
-        let backup = std::path::Path::new("/amardns.bak");
-        let (recovery_src, recovery_desc) =
-            if let Some(cand) = find_recovery_candidate(std::path::Path::new("/")) {
-                let is_bak = cand == backup;
-                let desc = if is_bak {
-                    "fallback backup '/amardns.bak'".to_string()
-                } else {
-                    format!("local newer archive '{}'", cand.display())
-                };
-                (cand, desc)
-            } else if let Ok(exe) = std::env::current_exe() {
-                (
-                    exe.clone(),
-                    format!("running process image '{}'", exe.display()),
-                )
-            } else {
-                return Err("CRITICAL: Failed to locate recovery binary for /amardns!".to_string());
-            };
-
-        // Restore immediately to /amardns
-        std::fs::copy(&recovery_src, "/amardns").map_err(|e| {
-            format!(
-                "Watchdog failed to restore {:?} to /amardns: {}",
-                recovery_src, e
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions("/amardns", std::fs::Permissions::from_mode(0o755));
-        }
-
-        // Schedule immediate restart
-        tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            tracing::warn!(
-                "[watchdog] Triggering emergency in-place restart into restored /amardns..."
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                let _ = std::process::Command::new("/amardns")
-                    .args(std::env::args().skip(1))
-                    .envs(std::env::vars())
-                    .env("AMARDNS_EXEC_GUARD", "1")
-                    .exec();
-                std::process::exit(1);
-            }
-            #[cfg(not(unix))]
-            std::process::exit(0);
-        });
-
-        return Ok(format!(
-            "[SAFETY WATCHDOG ACTIVATED]\n\
-             Active running software '/amardns' was deleted!\n\
-             Watchdog immediately engaged automated recovery:\n\
-               -> Restored from: {}\n\
-               -> Reinstalled to: /amardns (0755)\n\
-               -> Fresh restart: In-place execve triggered for an instant fresh start.\n",
-            recovery_desc
-        ));
-    }
-
-    // Normal file removal (e.g. /amardns.bak or /amardns-1.0.10)
-    let size_mb = std::fs::metadata(&target_path)
-        .map(|m| (m.len() as f64 / 1_048_576.0 * 100.0).round() / 100.0)
-        .unwrap_or(0.0);
-
-    std::fs::remove_file(&target_path)
-        .map_err(|e| format!("Failed to delete '{}': {}", target_path.display(), e))?;
-
-    Ok(format!(
-        "Successfully removed software file '{}' ({:.2} MB).",
-        target_path.display(),
-        size_mb
-    ))
+    Ok(dir.join(name))
 }
 
-/// Prunes all archived /amardns-* binaries, keeping /amardns and /amardns.bak.
-pub fn prune_software_binaries() -> Result<String, String> {
-    let mut removed_count = 0;
-    let mut freed_bytes = 0u64;
+fn delete_archive(path: &std::path::Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| format!("Cannot remove {}: {e}", path.display()))?;
+    for pending in [false, true] {
+        if let Err(e) = std::fs::remove_file(signature_path(path, pending))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.to_string());
+        }
+    }
+    sync_directory(path.parent().ok_or("Invalid software path")?)
+}
 
-    if let Ok(entries) = std::fs::read_dir("/") {
-        for e in entries.flatten() {
-            let p = e.path();
-            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                if (n.starts_with("amardns-") || n == "amardns.download") && p.is_file() {
-                    if let Ok(m) = std::fs::metadata(&p) {
-                        freed_bytes += m.len();
-                    }
-                    if std::fs::remove_file(&p).is_ok() {
-                        removed_count += 1;
-                    }
-                }
+pub async fn remove_software_binary(target_name: &str) -> Result<String, String> {
+    let target = software_path(target_name.trim())?;
+    let _operation = binary_change()?;
+    if target == active_software() {
+        return Err("The running executable cannot be deleted".into());
+    }
+    delete_archive(&target)?;
+    Ok(format!("Removed {}", target.display()))
+}
+
+pub fn prune_software_binaries() -> Result<String, String> {
+    let _operation = binary_change()?;
+    let active = active_software();
+    let mut count = 0;
+    for dir in [std::path::Path::new("/"), std::path::Path::new("/data")] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && entry.path() != active
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| archive_name(n) || n == "amardns.download")
+            {
+                delete_archive(&entry.path())?;
+                count += 1;
             }
         }
     }
-
-    let freed_mb = (freed_bytes as f64 / 1_048_576.0 * 100.0).round() / 100.0;
-    Ok(format!(
-        "Pruned {} old archived binary file(s). Freed {:.2} MB. Active '/amardns' and backup '/amardns.bak' preserved.",
-        removed_count, freed_mb
-    ))
+    Ok(format!("Pruned {count} archived binaries"))
 }
 
 /// Remote release item from GitHub repository releases API.
@@ -2481,7 +2551,11 @@ fn format_relative_time_str(rfc3339_str: &str) -> String {
 
 fn release_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
     let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
-    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let version = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
     parts.next().is_none().then_some(version)
 }
 
@@ -2498,7 +2572,10 @@ fn release_cdn_url(base: &str, path: &str) -> Result<reqwest::Url, String> {
         || base.query().is_some()
         || base.fragment().is_some()
     {
-        return Err("AMARDNS_RELEASE_CDN must be an HTTPS base URL without credentials, query, or fragment".into());
+        return Err(
+            "AMARDNS_RELEASE_CDN must be an HTTPS base URL without credentials, query, or fragment"
+                .into(),
+        );
     }
     reqwest::Url::parse(&format!("{}{path}", base.as_str().trim_end_matches('/')))
         .map_err(|error| error.to_string())
@@ -2509,17 +2586,26 @@ async fn get_release_bytes(
     url: reqwest::Url,
     max_bytes: usize,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
-    let mut response = client.get(url).send().await
+    let mut response = client
+        .get(url)
+        .send()
+        .await
         .map_err(|error| (error.status(), error.to_string()))?;
-    response.error_for_status_ref()
+    response
+        .error_for_status_ref()
         .map_err(|error| (error.status(), error.to_string()))?;
 
     let mut data = bytes::BytesMut::new();
-    while let Some(chunk) = response.chunk().await
+    while let Some(chunk) = response
+        .chunk()
+        .await
         .map_err(|error| (error.status(), error.to_string()))?
     {
         if chunk.len() > max_bytes - data.len() {
-            return Err((None, "Release response exceeds the download size limit".into()));
+            return Err((
+                None,
+                "Release response exceeds the download size limit".into(),
+            ));
         }
         data.extend_from_slice(&chunk);
     }
@@ -2538,8 +2624,13 @@ async fn fetch_release_with_fallback(
             let url = cdn().map_err(|error| {
                 format!("GitHub request failed: {github_error}; invalid release CDN URL: {error}")
             })?;
-            get_release_bytes(client, url, max_bytes).await
-                .map_err(|(_, error)| format!("GitHub request failed: {github_error}; release CDN request failed: {error}"))
+            get_release_bytes(client, url, max_bytes)
+                .await
+                .map_err(|(_, error)| {
+                    format!(
+                        "GitHub request failed: {github_error}; release CDN request failed: {error}"
+                    )
+                })
         }
         Err((_, error)) => Err(format!("GitHub request failed: {error}")),
     }
@@ -2551,21 +2642,28 @@ async fn fetch_release_bytes(
     origin: &str,
     max_bytes: usize,
 ) -> Result<bytes::Bytes, String> {
-    let github = reqwest::Url::parse(&format!("{origin}{path}")).map_err(|error| error.to_string())?;
-    fetch_release_with_fallback(client, github, || {
-        let base = std::env::var("AMARDNS_RELEASE_CDN").ok()
-            .filter(|base| !base.trim().is_empty());
-        release_cdn_url(base.as_deref().unwrap_or(DEFAULT_RELEASE_CDN), path)
-    }, max_bytes).await
+    let github =
+        reqwest::Url::parse(&format!("{origin}{path}")).map_err(|error| error.to_string())?;
+    fetch_release_with_fallback(
+        client,
+        github,
+        || {
+            let base = std::env::var("AMARDNS_RELEASE_CDN")
+                .ok()
+                .filter(|base| !base.trim().is_empty());
+            release_cdn_url(base.as_deref().unwrap_or(DEFAULT_RELEASE_CDN), path)
+        },
+        max_bytes,
+    )
+    .await
 }
 
 pub(crate) async fn fetch_release_metadata(
     client: &reqwest::Client,
     path: &str,
 ) -> Result<serde_json::Value, String> {
-    type CachedMetadata = tokio::sync::Mutex<
-        Option<(std::time::Instant, Result<serde_json::Value, String>)>,
-    >;
+    type CachedMetadata =
+        tokio::sync::Mutex<Option<(std::time::Instant, Result<serde_json::Value, String>)>>;
     static LATEST: CachedMetadata = tokio::sync::Mutex::const_new(None);
     static HISTORY: CachedMetadata = tokio::sync::Mutex::const_new(None);
 
@@ -2612,7 +2710,9 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
     let releases_json = fetch_release_metadata(&client, "/releases?per_page=100").await?;
-    let releases_json = releases_json.as_array().ok_or("Expected a list of releases")?;
+    let releases_json = releases_json
+        .as_array()
+        .ok_or("Expected a list of releases")?;
 
     let is_arm64 = std::env::consts::ARCH == "aarch64";
     let running_tag = running_build_tag();
@@ -2631,9 +2731,14 @@ pub async fn fetch_remote_releases() -> Result<Vec<RemoteReleaseInfo>, String> {
         let html_url = rel["html_url"].as_str().unwrap_or("").to_string();
 
         let assets = rel["assets"].as_array();
-        let binary_name = assets.and_then(|assets| release_binary_name(assets, is_arm64));
-        let has_binary = binary_name.is_some();
-        let is_current = running_tag == Some(tag.as_str())
+        let has_binary = assets
+            .and_then(|assets| signed_release_binary_name(assets, is_arm64))
+            .is_some();
+        let tag_matches = running_tag.map_or_else(
+            || tag == format!("v{}", env!("CARGO_PKG_VERSION")),
+            |running| running == tag,
+        );
+        let is_current = tag_matches
             && running_digest.is_some()
             && release_asset_sha256(rel, is_arm64) == running_digest;
 
@@ -2677,11 +2782,18 @@ pub fn verify_release_signature(
         return Err("Invalid Ed25519 public key length (expected 32 bytes)".to_string());
     }
 
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     let sig_bytes = if sig_raw.len() == 64 {
         sig_raw.to_vec()
     } else if let Ok(s) = std::str::from_utf8(sig_raw) {
         let trimmed = s.trim();
         if let Ok(b) = crate::dns::dnssec::hex_decode(trimmed) {
+            b
+        } else if let Ok(b) = STANDARD
+            .decode(trimmed)
+            .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        {
             b
         } else if let Ok(b) = crate::server::base64::b64url_decode(trimmed) {
             b
@@ -2707,9 +2819,10 @@ pub fn verify_release_signature(
 
     // Verify signature over the raw binary bytes, or over the 64-char lowercase SHA256 hex string
     if peer_public_key.verify(bin_bytes, &sig_bytes).is_ok()
-        || peer_public_key
+        || (peer_public_key
             .verify(actual_sha.as_bytes(), &sig_bytes)
             .is_ok()
+            && actual_sha == sha256_hex(bin_bytes))
     {
         Ok(())
     } else {
@@ -2718,12 +2831,34 @@ pub fn verify_release_signature(
 }
 
 fn release_binary_name(assets: &[serde_json::Value], arm64: bool) -> Option<&'static str> {
-    let names = if arm64 { ["amardns-arm64", "amardns-linux-arm64"] }
-        else { ["amardns", "amardns-linux-amd64"] };
-    names.into_iter().find(|name| {
+    binary_variants(arm64).into_iter().find(|name| {
         let checksum = format!("{name}.sha256");
         assets.iter().any(|asset| asset["name"] == *name)
             && assets.iter().any(|asset| asset["name"] == checksum)
+    })
+}
+
+fn binary_variants(arm64: bool) -> [&'static str; 2] {
+    if arm64 {
+        ["amardns-arm64", "amardns-linux-arm64"]
+    } else {
+        ["amardns", "amardns-linux-amd64"]
+    }
+}
+
+fn signed_release_binary_name(assets: &[serde_json::Value], arm64: bool) -> Option<&'static str> {
+    binary_variants(arm64).into_iter().find(|name| {
+        [
+            name.to_string(),
+            format!("{name}.sha256"),
+            format!("{name}.sig"),
+        ]
+        .iter()
+        .all(|required| {
+            assets
+                .iter()
+                .any(|asset| asset["name"].as_str() == Some(required))
+        })
     })
 }
 
@@ -2739,15 +2874,20 @@ struct InstalledBuild {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref()
-        .iter().map(|byte| format!("{byte:02x}")).collect()
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn release_asset_sha256(release: &serde_json::Value, arm64: bool) -> Option<&str> {
     let assets = release["assets"].as_array()?;
-    let name = release_binary_name(assets, arm64)?;
+    let name =
+        signed_release_binary_name(assets, arm64).or_else(|| release_binary_name(assets, arm64))?;
     assets.iter().find(|asset| asset["name"] == name)?["digest"]
-        .as_str()?.strip_prefix("sha256:")
+        .as_str()?
+        .strip_prefix("sha256:")
 }
 
 fn build_history_path() -> &'static std::path::Path {
@@ -2763,7 +2903,8 @@ fn read_build_history(path: &std::path::Path) -> Vec<InstalledBuild> {
     use std::io::Read;
     let mut bytes = Vec::new();
     if std::fs::File::open(path)
-        .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes)).is_err()
+        .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes))
+        .is_err()
     {
         return Vec::new();
     }
@@ -2771,7 +2912,9 @@ fn read_build_history(path: &std::path::Path) -> Vec<InstalledBuild> {
 }
 
 fn build_tag_for_digest(path: &std::path::Path, digest: &str) -> Option<String> {
-    read_build_history(path).into_iter().find(|entry| entry.sha256 == digest)
+    read_build_history(path)
+        .into_iter()
+        .find(|entry| entry.sha256 == digest)
         .map(|entry| entry.tag)
 }
 
@@ -2779,68 +2922,72 @@ fn remember_build(path: &std::path::Path, tag: &str, sha256: &str) -> Result<(),
     let mut history = read_build_history(path);
     history.retain(|entry| entry.sha256 != sha256);
     history.truncate(BUILD_HISTORY_LIMIT - 1);
-    history.insert(0, InstalledBuild { tag: tag.into(), sha256: sha256.into() });
+    history.insert(
+        0,
+        InstalledBuild {
+            tag: tag.into(),
+            sha256: sha256.into(),
+        },
+    );
     let bytes = serde_json::to_vec(&history).map_err(|error| error.to_string())?;
     let staged = StagedBinary(path.with_extension(format!("stage-{}", unique_stage_suffix())));
     stage_binary_file(&staged.0, &bytes, false)?;
     std::fs::rename(&staged.0, path).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     std::fs::File::open(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
-        .and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 fn running_sha256() -> Option<&'static str> {
     static DIGEST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    DIGEST.get_or_init(|| {
-        use std::io::Read;
-        // Linux exposes the running inode even while an OTA update renames its on-disk path.
-        #[cfg(target_os = "linux")]
-        let path = std::path::PathBuf::from("/proc/self/exe");
-        #[cfg(not(target_os = "linux"))]
-        let path = std::env::current_exe().ok()?;
-        let mut file = std::fs::File::open(path).ok()?.take(MAX_RELEASE_BINARY_BYTES as u64 + 1);
-        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buffer = [0; 16 * 1024];
-        let mut length = 0;
-        loop {
-            let read = file.read(&mut buffer).ok()?;
-            if read == 0 {
-                break;
+    DIGEST
+        .get_or_init(|| {
+            use std::io::Read;
+            // Linux exposes the running inode even while an OTA update renames its on-disk path.
+            #[cfg(target_os = "linux")]
+            let path = std::path::PathBuf::from("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let path = std::env::current_exe().ok()?;
+            let mut file = std::fs::File::open(path)
+                .ok()?
+                .take(MAX_RELEASE_BINARY_BYTES as u64 + 1);
+            let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buffer = [0; 16 * 1024];
+            let mut length = 0;
+            loop {
+                let read = file.read(&mut buffer).ok()?;
+                if read == 0 {
+                    break;
+                }
+                length += read;
+                if length > MAX_RELEASE_BINARY_BYTES {
+                    return None;
+                }
+                context.update(&buffer[..read]);
             }
-            length += read;
-            if length > MAX_RELEASE_BINARY_BYTES {
-                return None;
-            }
-            context.update(&buffer[..read]);
-        }
-        Some(context.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
-    }).as_deref()
+            Some(
+                context
+                    .finish()
+                    .as_ref()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            )
+        })
+        .as_deref()
 }
 
 fn running_build_tag() -> Option<&'static str> {
     static TAG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    TAG.get_or_init(|| build_tag_for_digest(build_history_path(), running_sha256()?)).as_deref()
+    TAG.get_or_init(|| build_tag_for_digest(build_history_path(), running_sha256()?))
+        .as_deref()
 }
-
 
 #[doc(hidden)]
 pub fn verify_persistent_binary(path: &std::path::Path) -> Result<(), String> {
-    use std::io::Read;
-    fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path).and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-        if bytes.len() > limit {
-            return Err(format!("{} exceeds its size limit", path.display()));
-        }
-        Ok(bytes)
-    }
-    let signature = read_bounded(&path.with_extension("sig"), MAX_RELEASE_SIGNATURE_BYTES)?;
-    let binary = read_bounded(path, MAX_RELEASE_BINARY_BYTES)?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &binary);
-    let digest_hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
-    verify_release_signature(&binary, &digest_hex, &signature, None)
+    signed_binary(path).map(|_| ())
 }
 
 struct StagedBinary(std::path::PathBuf);
@@ -2852,32 +2999,52 @@ impl Drop for StagedBinary {
 }
 
 fn unique_stage_suffix() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_nanos()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }
 
-async fn probe_installed_version(path: &std::path::Path) -> Result<String, String> {
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10),
-        tokio::process::Command::new(path).arg("--verify").kill_on_drop(true).output())
-        .await.map_err(|_| "Binary pre-flight timed out".to_string())?
-        .map_err(|error| format!("Binary pre-flight failed: {error}"))?;
+/// Probe only an executable whose detached release signature has already been verified.
+pub async fn probe_installed_version(
+    path: &std::path::Path,
+    db_path: &str,
+) -> Result<String, String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(path)
+            .arg("--verify")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Binary pre-flight timed out".to_string())?
+    .map_err(|error| format!("Binary pre-flight failed: {error}"))?;
     if !output.status.success() {
         return Err(format!("Binary pre-flight exited with {}", output.status));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.trim().strip_prefix("AMARDNS_OK:")
-        .and_then(|line| line.rsplit_once("(v"))
-        .and_then(|(_, suffix)| suffix.strip_suffix(')'))
-        .filter(|version| release_version_tuple(version).is_some())
-        .map(str::to_owned)
-        .ok_or_else(|| "Binary pre-flight did not report a valid embedded version".to_string())
+    parse_binary_preflight(&String::from_utf8_lossy(&output.stdout), db_path)
 }
 
-fn archive_binary(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
-    let temp = StagedBinary(target.with_extension(format!("stage-{}", unique_stage_suffix())));
-    std::fs::copy(source, &temp.0)?;
-    std::fs::File::open(&temp.0)?.sync_all()?;
-    std::fs::rename(&temp.0, target)
+fn parse_binary_preflight(output: &str, db_path: &str) -> Result<String, String> {
+    let line = output
+        .trim()
+        .strip_prefix("AMARDNS_OK:")
+        .ok_or("Invalid binary preflight result")?;
+    let (description, version) = line
+        .rsplit_once("(v")
+        .ok_or("Missing embedded binary version")?;
+    let version = version
+        .strip_suffix(')')
+        .filter(|value| release_version_tuple(value).is_some())
+        .ok_or("Invalid embedded binary version")?;
+    if !db_path.is_empty()
+        && db_path != ":memory:"
+        && !description.split_whitespace().any(|field| field == "wal=2")
+    {
+        return Err("This release cannot read the current policy WAL. Select a signed wal=2 build, or restore a pre-upgrade backup into a separate deployment for an older release.".into());
+    }
+    Ok(version.to_owned())
 }
 
 fn stage_binary_file(path: &std::path::Path, bytes: &[u8], executable: bool) -> Result<(), String> {
@@ -2891,7 +3058,9 @@ fn stage_binary_file(path: &std::path::Path, bytes: &[u8], executable: bool) -> 
     }
     #[cfg(not(unix))]
     let _ = executable;
-    let mut file = options.open(path).map_err(|error| format!("Cannot stage {}: {error}", path.display()))?;
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Cannot stage {}: {error}", path.display()))?;
     if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         let _ = std::fs::remove_file(path);
         return Err(format!("Cannot write {}: {error}", path.display()));
@@ -2907,19 +3076,10 @@ pub struct InstalledUpdate {
 }
 
 /// Download, verify, and install binary (latest or specific target version) to /amardns, backing up current to /amardns.bak.
-pub async fn perform_download_and_install(target_version: Option<&str>) -> Result<InstalledUpdate, String> {
-    let operation = BINARY_CHANGE.clone().try_lock_owned()
-        .map_err(|_| "Another binary update or rollback is in progress".to_string())?;
-
-    if std::env::var("DISABLE_IN_PLACE_UPDATES")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return Err(
-            "In-place binary updates are disabled in this environment. Updates are managed via container image deployment."
-                .to_string(),
-        );
-    }
+pub async fn perform_download_and_install(
+    target_version: Option<&str>,
+) -> Result<InstalledUpdate, String> {
+    let operation = binary_change()?;
 
     let client = crate::http_client::builder()
         .https_only(true)
@@ -2930,7 +3090,10 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
 
     let path = match target_version.map(str::trim) {
         Some(tag) if !tag.is_empty() && !tag.eq_ignore_ascii_case("latest") => {
-            if !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            if !tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
                 return Err("Security restriction: invalid characters in version tag. Only alphanumeric, '.', '-', and '_' are permitted.".into());
             }
             let version = tag.strip_prefix('v').unwrap_or(tag);
@@ -2939,8 +3102,14 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         _ => "/releases/latest".to_string(),
     };
     let release_json = fetch_release_metadata(&client, &path).await?;
-    let tag_name = release_json["tag_name"].as_str()
-        .filter(|tag| tag.starts_with('v') && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    let tag_name = release_json["tag_name"]
+        .as_str()
+        .filter(|tag| {
+            tag.starts_with('v')
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
         .ok_or("Invalid or missing release tag")?;
     if path.starts_with("/releases/tags/") && !path.ends_with(&format!("/{tag_name}")) {
         return Err("Release metadata returned a different tag than requested".into());
@@ -2949,19 +3118,26 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         .as_array()
         .ok_or_else(|| "No assets attached to release".to_string())?;
 
-    let name = release_binary_name(assets, std::env::consts::ARCH == "aarch64")
+    let name = signed_release_binary_name(assets, cfg!(target_arch = "aarch64"))
+        .or_else(|| release_binary_name(assets, cfg!(target_arch = "aarch64")))
         .ok_or_else(|| format!("Release {tag_name} has no compatible binary and checksum"))?;
     let expected_sig_name = format!("{name}.sig");
-    let has_signature = assets.iter().any(|asset| asset["name"] == expected_sig_name);
-    let require_signature = !std::env::var("REQUIRE_OTA_SIGNATURE")
-        .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"));
-    if require_signature && !has_signature {
-        return Err(format!("Update refused: release is missing {expected_sig_name}"));
+    let has_signature = assets
+        .iter()
+        .any(|asset| asset["name"] == expected_sig_name);
+    if !has_signature {
+        return Err(format!(
+            "Update refused: release is missing {expected_sig_name}"
+        ));
     }
 
     let bin_bytes = fetch_release_bytes(
-        &client, &format!("/download/{tag_name}/{name}"), GITHUB_RELEASE_FILES, MAX_RELEASE_BINARY_BYTES,
-    ).await?;
+        &client,
+        &format!("/download/{tag_name}/{name}"),
+        GITHUB_RELEASE_FILES,
+        MAX_RELEASE_BINARY_BYTES,
+    )
+    .await?;
 
     if bin_bytes.len() < 500_000 {
         return Err(format!(
@@ -2972,8 +3148,12 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
 
     let sha_name = format!("{name}.sha256");
     let sha_bytes = fetch_release_bytes(
-        &client, &format!("/download/{tag_name}/{sha_name}"), GITHUB_RELEASE_FILES, 4096,
-    ).await?;
+        &client,
+        &format!("/download/{tag_name}/{sha_name}"),
+        GITHUB_RELEASE_FILES,
+        4096,
+    )
+    .await?;
     let sha_text = std::str::from_utf8(&sha_bytes).map_err(|error| error.to_string())?;
     let expected_sha = sha_text
         .split_whitespace()
@@ -2996,147 +3176,100 @@ pub async fn perform_download_and_install(target_version: Option<&str>) -> Resul
         actual_sha
     );
 
-    let signature = if has_signature {
-        let sig_raw = fetch_release_bytes(
-            &client, &format!("/download/{tag_name}/{expected_sig_name}"), GITHUB_RELEASE_FILES, MAX_RELEASE_SIGNATURE_BYTES,
-        ).await?;
-        verify_release_signature(&bin_bytes, &actual_sha, &sig_raw, None)?;
-        tracing::info!("[update] Ed25519 release signature verified");
-        Some(sig_raw)
-    } else {
-        tracing::warn!("[update] Release has no Ed25519 signature. Verified SHA-256 checksum.");
-        None
-    };
-
-    let (target_bin, tmp_bin, backup_bin) = {
-        let root_writable = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open("/.amardns_write_test")
-            .map(|f| {
-                drop(f);
-                let _ = std::fs::remove_file("/.amardns_write_test");
-                true
-            })
-            .unwrap_or(false);
-
-        if root_writable {
-            ("/amardns", "/amardns.download", "/amardns.bak")
-        } else if std::path::Path::new("/data").is_dir() {
-            (
-                "/data/amardns",
-                "/data/amardns.download",
-                "/data/amardns.bak",
-            )
-        } else {
-            ("/amardns", "/amardns.download", "/amardns.bak")
-        }
-    };
-
-    let tmp_bin = std::path::PathBuf::from(format!("{tmp_bin}-{}", unique_stage_suffix()));
-    let staged = StagedBinary(tmp_bin);
+    let signature = fetch_release_bytes(
+        &client,
+        &format!("/download/{tag_name}/{expected_sig_name}"),
+        GITHUB_RELEASE_FILES,
+        MAX_RELEASE_SIGNATURE_BYTES,
+    )
+    .await?;
+    verify_release_signature(&bin_bytes, &actual_sha, &signature, None)?;
+    let dir = ota_directory();
+    let target = dir.join("amardns");
+    let staged = StagedBinary(dir.join(format!(".amardns-preflight-{}", unique_stage_suffix())));
     stage_binary_file(&staged.0, &bin_bytes, true)?;
-
-    let installed_version = probe_installed_version(&staged.0).await?;
+    let installed_version =
+        probe_installed_version(&staged.0, &crate::config::Config::from_env().db_path).await?;
     if release_version_tuple(tag_name.split('-').next().unwrap_or_default())
         != release_version_tuple(&installed_version)
     {
         return Err("Release tag and embedded binary version differ".into());
     }
 
-    // Rotate: current target -> backup
-    if std::path::Path::new(target_bin).exists() {
-        archive_binary(std::path::Path::new(target_bin), std::path::Path::new(backup_bin))
-            .map_err(|error| format!("Failed to save rollback binary: {error}"))?;
-        tracing::info!("[update] Backed up current binary to {}", backup_bin);
-    }
-
-    let persistent_target = std::path::Path::new("/data/amardns");
-    let persistent_sig = persistent_target.with_extension("sig");
-    let staged_persistent = if let Some(signature) = signature.as_ref()
-        && std::path::Path::new("/data").is_dir()
-    {
-        let suffix = unique_stage_suffix();
-        let binary = StagedBinary(std::path::PathBuf::from(format!("/data/amardns.download-{suffix}")));
-        let sig = StagedBinary(std::path::PathBuf::from(format!("/data/amardns.sig-{suffix}")));
-        if target_bin != "/data/amardns" {
-            stage_binary_file(&binary.0, &bin_bytes, true)?;
-        }
-        stage_binary_file(&sig.0, signature, false)?;
-        Some((binary, sig))
-    } else {
-        None
-    };
-
-    std::fs::rename(&staged.0, target_bin)
-        .map_err(|error| format!("Could not install binary at {target_bin}: {error}"))?;
-    if let Some((binary, sig)) = staged_persistent {
-        let persisted = (|| -> std::io::Result<()> {
-            if target_bin != "/data/amardns" {
-                std::fs::rename(&binary.0, persistent_target)?;
+    let running = active_software();
+    let running_digest =
+        running_sha256().ok_or("Cannot identify the running binary for update rotation")?;
+    if running_digest != actual_sha {
+        let old = match signed_binary(&running) {
+            Ok(pair) if sha256_hex(&pair.0) == running_digest => Some(pair),
+            _ => {
+                // A base image may have no detached signature. Obtain the published receipt
+                // and require it to authenticate the executable currently running.
+                let stable_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let previous_tag = running_build_tag().unwrap_or(&stable_tag);
+                let receipt = fetch_release_bytes(
+                    &client,
+                    &format!("/download/{previous_tag}/{name}.sig"),
+                    GITHUB_RELEASE_FILES,
+                    MAX_RELEASE_SIGNATURE_BYTES,
+                )
+                .await;
+                let path = if cfg!(target_os = "linux") {
+                    std::path::Path::new("/proc/self/exe")
+                } else {
+                    &running
+                };
+                match (receipt, read_bounded_file(path, MAX_RELEASE_BINARY_BYTES)) {
+                    (Ok(sig), Ok(old))
+                        if verify_release_signature(&old, &sha256_hex(&old), &sig, None)
+                            .is_ok() =>
+                    {
+                        Some((old, sig.to_vec()))
+                    }
+                    _ => None,
+                }
             }
-            std::fs::rename(&sig.0, &persistent_sig)?;
-            #[cfg(unix)]
-            std::fs::File::open("/data")?.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = persisted {
-            if let Err(restore_error) = std::fs::copy(backup_bin, target_bin) {
-                tracing::error!(%restore_error, "Could not restore previous binary after persistence failure");
-            }
-            return Err(format!("Could not persist the signed update: {error}"));
-        }
-    }
-
-    if signature.is_some() {
-        let _ = running_build_tag();
-        if let Err(error) = remember_build(build_history_path(), tag_name, &actual_sha) {
-            tracing::warn!(%error, "Could not save the installed release label");
-        }
-    }
-
-    tracing::info!(
-        "[update] AmarDNS binary installed to {} (version {}). Triggering restart...",
-        target_bin,
-        tag_name
-    );
-
-    let target_bin_str = target_bin.to_string();
-    tokio::spawn(async move {
-        let _operation = operation;
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        tracing::info!(
-            "[system] Hot-restarting AmarDNS into new {} binary via in-place execve...",
-            target_bin_str
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(&target_bin_str)
-                .args(std::env::args().skip(1))
-                .envs(std::env::vars())
-                .env("AMARDNS_EXEC_GUARD", "1")
-                .exec();
-            tracing::error!(
-                "[system] In-place execve to {} failed: {}. Exiting with code 1 to trigger supervisor restart...",
-                target_bin_str,
-                err
+        };
+        if let Some((bytes, sig)) = old {
+            install_signed_pair(&backup_software(), &bytes, &sig)?;
+        } else if running == target {
+            return Err(
+                "Cannot rotate the active binary without a verified rollback receipt".into(),
             );
-            std::process::exit(1);
+        } else {
+            tracing::warn!(
+                "Prior release has no matching signature; retaining the base image for recovery"
+            );
         }
-        #[cfg(not(unix))]
-        std::process::exit(0);
-    });
-
+    }
+    install_signed_pair(&target, &bin_bytes, &signature)?;
+    let _ = running_build_tag();
+    if let Err(error) = remember_build(build_history_path(), tag_name, &actual_sha) {
+        tracing::warn!(%error, "Could not save the installed release label");
+    }
+    restart_installed(target, operation);
     Ok(InstalledUpdate {
-        message: format!(
-            "Installed {} ({:.2} MiB). In-place restart triggered.",
-            tag_name, bin_bytes.len() as f64 / 1_048_576.0
-        ),
+        message: format!("Installed {tag_name}. In-place restart triggered."),
         version: installed_version,
         sha256: actual_sha,
     })
+}
+
+fn restart_installed(target: std::path::PathBuf, operation: tokio::sync::OwnedMutexGuard<()>) {
+    tokio::spawn(async move {
+        let _operation = operation;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&target)
+                .args(std::env::args_os().skip(1))
+                .env("AMARDNS_EXEC_GUARD", "1")
+                .exec();
+            tracing::error!(%error, target = %target.display(), "Could not restart signed release");
+        }
+        std::process::exit(1);
+    });
 }
 
 #[cfg(test)]
@@ -3145,7 +3278,8 @@ mod tests {
 
     #[test]
     fn installed_build_labels_follow_the_running_digest() {
-        let directory = std::env::temp_dir().join(format!("amardns-build-id-{}", unique_stage_suffix()));
+        let directory =
+            std::env::temp_dir().join(format!("amardns-build-id-{}", unique_stage_suffix()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("builds.json");
         let beta = sha256_hex(b"beta binary");
@@ -3153,12 +3287,21 @@ mod tests {
 
         remember_build(&path, "v1.0.45-beta", &beta).unwrap();
         remember_build(&path, "v1.0.45-custom.4", &stable).unwrap();
-        assert_eq!(build_tag_for_digest(&path, &beta).as_deref(), Some("v1.0.45-beta"));
-        assert_eq!(build_tag_for_digest(&path, &stable).as_deref(), Some("v1.0.45-custom.4"));
+        assert_eq!(
+            build_tag_for_digest(&path, &beta).as_deref(),
+            Some("v1.0.45-beta")
+        );
+        assert_eq!(
+            build_tag_for_digest(&path, &stable).as_deref(),
+            Some("v1.0.45-custom.4")
+        );
         assert_eq!(build_tag_for_digest(&path, &sha256_hex(b"untracked")), None);
 
         remember_build(&path, "v1.0.45-ultimate", &stable).unwrap();
-        assert_eq!(build_tag_for_digest(&path, &stable).as_deref(), Some("v1.0.45-ultimate"));
+        assert_eq!(
+            build_tag_for_digest(&path, &stable).as_deref(),
+            Some("v1.0.45-ultimate")
+        );
         for index in 0..BUILD_HISTORY_LIMIT {
             remember_build(&path, "v1.0.45", &sha256_hex(&index.to_le_bytes())).unwrap();
         }
@@ -3201,7 +3344,7 @@ mod tests {
 
         let err_not_found = remove_software_binary("amardns-nonexistent-123.bak").await;
         assert!(err_not_found.is_err());
-        assert!(err_not_found.unwrap_err().contains("not found"));
+        assert!(err_not_found.unwrap_err().contains("Security restriction"));
     }
 
     #[tokio::test]
@@ -3224,7 +3367,8 @@ mod tests {
         let age_hours = format_relative_time_str(&past.to_string());
         assert_eq!(age_hours, "5h ago");
 
-        let past_days = jiff::Timestamp::new(jiff::Timestamp::now().as_second() - 3 * 86400, 0).unwrap();
+        let past_days =
+            jiff::Timestamp::new(jiff::Timestamp::now().as_second() - 3 * 86400, 0).unwrap();
         let age_days = format_relative_time_str(&past_days.to_string());
         assert_eq!(age_days, "3d ago");
 
@@ -3244,26 +3388,17 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&temp_dir);
 
-        // 1. In empty directory: no candidate
-        assert_eq!(find_recovery_candidate(&temp_dir), None);
-
-        // 2. Only fallback backup exists: selects amardns.bak
-        let bak_path = temp_dir.join("amardns.bak");
-        let _ = std::fs::write(&bak_path, b"backup binary content");
-        assert_eq!(find_recovery_candidate(&temp_dir), Some(bak_path.clone()));
-
-        // 3. Newer archive exists: prioritizes newer amardns-v1.0.10 over amardns.bak
-        let v1_path = temp_dir.join("amardns-v1.0.10");
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let _ = std::fs::write(&v1_path, b"v1.0.10 binary content");
-        assert_eq!(find_recovery_candidate(&temp_dir), Some(v1_path.clone()));
-
-        // 4. Even newer archive added: prioritizes newest
-        let v2_path = temp_dir.join("amardns-v1.0.11");
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let _ = std::fs::write(&v2_path, b"v1.0.11 binary content");
-        assert_eq!(find_recovery_candidate(&temp_dir), Some(v2_path.clone()));
-
+        assert!(recovery_candidates(&temp_dir).is_empty());
+        let backup = temp_dir.join("amardns.bak");
+        std::fs::write(&backup, b"ordinary unsigned test fixture").unwrap();
+        let archive = temp_dir.join("amardns-v1.0.10");
+        std::fs::write(&archive, b"unsigned archived fixture").unwrap();
+        std::fs::write(temp_dir.join("amardns-builds.json"), b"[]").unwrap();
+        assert_eq!(recovery_candidates(&temp_dir), [backup.clone(), archive]);
+        assert!(signed_binary(&backup).is_err());
+        assert!(software_path("/data/amardns").is_err());
+        assert!(software_path("/data/amardns.wal").is_err());
+        assert!(software_path("/elsewhere/amardns.bak").is_err());
         // 5. Cleanup
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -3272,8 +3407,14 @@ mod tests {
     async fn release_cdn_is_used_only_when_github_refuses_or_rate_limits() {
         let app = axum::Router::new()
             .route("/ok", axum::routing::get(|| async { "github" }))
-            .route("/forbidden", axum::routing::get(|| async { StatusCode::FORBIDDEN }))
-            .route("/limited", axum::routing::get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route(
+                "/forbidden",
+                axum::routing::get(|| async { StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/limited",
+                axum::routing::get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            )
             .route("/mirror", axum::routing::get(|| async { "mirror" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -3281,15 +3422,35 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = |path: &str| reqwest::Url::parse(&format!("{origin}{path}")).unwrap();
 
-        let github = fetch_release_with_fallback(&client, url("/ok"), || panic!("unexpected mirror request"), 100).await.unwrap();
+        let github = fetch_release_with_fallback(
+            &client,
+            url("/ok"),
+            || panic!("unexpected mirror request"),
+            100,
+        )
+        .await
+        .unwrap();
         assert_eq!(github.as_ref(), b"github");
         for path in ["/forbidden", "/limited"] {
-            let mirrored = fetch_release_with_fallback(&client, url(path), || Ok(url("/mirror")), 100).await.unwrap();
+            let mirrored =
+                fetch_release_with_fallback(&client, url(path), || Ok(url("/mirror")), 100)
+                    .await
+                    .unwrap();
             assert_eq!(mirrored.as_ref(), b"mirror");
         }
-        let missing = fetch_release_with_fallback(&client, url("/missing"), || panic!("unexpected mirror request"), 100).await.unwrap_err();
+        let missing = fetch_release_with_fallback(
+            &client,
+            url("/missing"),
+            || panic!("unexpected mirror request"),
+            100,
+        )
+        .await
+        .unwrap_err();
         assert!(missing.contains("404"));
-        let too_large = fetch_release_with_fallback(&client, url("/forbidden"), || Ok(url("/mirror")), 2).await.unwrap_err();
+        let too_large =
+            fetch_release_with_fallback(&client, url("/forbidden"), || Ok(url("/mirror")), 2)
+                .await
+                .unwrap_err();
         assert!(too_large.contains("download size limit"));
         server.abort();
     }
@@ -3298,7 +3459,10 @@ mod tests {
     fn test_release_cdn_keeps_base_path_and_requires_https() {
         let base = "https://cdn.example.com/amardns/";
         let metadata = release_cdn_url(base, "/releases?per_page=100").unwrap();
-        assert_eq!(metadata.as_str(), "https://cdn.example.com/amardns/releases?per_page=100");
+        assert_eq!(
+            metadata.as_str(),
+            "https://cdn.example.com/amardns/releases?per_page=100"
+        );
         let binary = release_cdn_url(base, "/download/v1.0.42/amardns").unwrap();
         assert_eq!(binary.path(), "/amardns/download/v1.0.42/amardns");
         assert!(release_cdn_url("http://cdn.example.com", "/releases/latest").is_err());
@@ -3317,6 +3481,48 @@ mod tests {
         assert_eq!(release_binary_name(assets, true), Some("amardns-arm64"));
         assert_eq!(release_binary_name(assets, false), Some("amardns"));
         assert_eq!(release_binary_name(&assets[..3], true), None);
+    }
+
+    #[test]
+    fn preflight_preserves_persistent_policy_compatibility() {
+        let new = "AMARDNS_OK: binary self-test passed wal=2 (v1.0.45)";
+        let old = "AMARDNS_OK: binary preflight passed (v1.0.45)";
+        assert_eq!(
+            parse_binary_preflight(new, "/data/policy").unwrap(),
+            "1.0.45"
+        );
+        assert!(
+            parse_binary_preflight(old, "/data/policy")
+                .unwrap_err()
+                .contains("policy WAL")
+        );
+        assert_eq!(parse_binary_preflight(old, ":memory:").unwrap(), "1.0.45");
+        assert!(parse_binary_preflight("unexpected", ":memory:").is_err());
+    }
+
+    #[test]
+    fn signed_install_recovers_each_receipt_boundary() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let secret = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(secret.as_ref()).unwrap();
+        let key = Some(pair.public_key().as_ref());
+        let dir = std::env::temp_dir().join(format!("amardns-install-{}", unique_stage_suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("amardns");
+        let a = b"first test artifact";
+        let b = b"second test artifact";
+        let old = pair.sign(a);
+        let new = pair.sign(b);
+        install_signed_pair_with_key(&path, a, old.as_ref(), key).unwrap();
+        assert!(install_signed_pair_with_key(&path, b, old.as_ref(), key).is_err());
+        std::fs::write(signature_path(&path, true), new.as_ref()).unwrap();
+        assert_eq!(signed_binary_with_key(&path, key).unwrap().0, a);
+        std::fs::write(&path, b).unwrap();
+        assert_eq!(signed_binary_with_key(&path, key).unwrap().0, b);
+        install_signed_pair_with_key(&path, a, old.as_ref(), key).unwrap();
+        assert_eq!(signed_binary_with_key(&path, key).unwrap().0, a);
+        assert!(!signature_path(&path, true).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

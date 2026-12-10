@@ -21,7 +21,11 @@ impl BloomFilter {
         let m_ideal = (-(n * p.ln()) / ln2_sq).ceil() as usize;
 
         // Round up to the nearest power of 2, with minimum 512 bits (1 cache line = 64 bytes = 8 u64s)
-        let bits = m_ideal.max(512).next_power_of_two();
+        // Keep the power-of-two storage invariant even for overflowing public sizing requests.
+        // Match the largest supported threat filter (256 MiB).
+        let bits = m_ideal
+            .clamp(512, 256 * 1024 * 1024 * 8usize)
+            .next_power_of_two();
 
         // Optimal number of hash functions: k = (m / n) * ln(2)
         let bits_per_elem = (bits as f64) / n;
@@ -45,9 +49,12 @@ impl BloomFilter {
 
     /// Keep two feed generations within half of the configured process budget.
     pub fn for_threat_budget(total_memory_mib: f64) -> Self {
-        let configured = std::env::var("BLOOM_THREAT_SIZE_MB").ok()
-            .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(16)
-            .clamp(4, 256).next_power_of_two();
+        let configured = std::env::var("BLOOM_THREAT_SIZE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(4, 256)
+            .next_power_of_two();
         let budget = ((total_memory_mib / 4.0) as usize).clamp(4, 256);
         let max_mib = 1usize << budget.ilog2();
         let mib = configured.min(max_mib);
@@ -135,7 +142,7 @@ impl BloomFilter {
         for probe in 0..self.num_hashes {
             let index = self.probe_index(h1, h2, probe);
             // Every index is masked below the size of the allocated power-of-two bitset.
-            let word = unsafe { *self.words.get_unchecked(index >> 6) };
+            let word = self.words[index >> 6];
             if word & (1u64 << (index & 63)) == 0 {
                 return false;
             }
@@ -157,7 +164,7 @@ impl BloomFilter {
             let index = self.probe_index(h1, h2, probe);
             let mask = 1u64 << (index & 63);
             // The bitset is a power of two and probe_index masks all indices.
-            let word = unsafe { self.words.get_unchecked_mut(index >> 6) };
+            let word = &mut self.words[index >> 6];
             new_bits += usize::from(*word & mask == 0);
             *word |= mask;
         }
@@ -210,13 +217,17 @@ impl BloomFilter {
     /// Looks up a complete wire name and its parent domains, excluding the TLD.
     pub fn contains_wire_with_subdomains(&self, wire: &[u8], offset: usize) -> bool {
         let mut name = [0; 253];
-        let Some(len) = decode_wire_name(wire, offset, &mut name) else { return false };
+        let Some(len) = decode_wire_name(wire, offset, &mut name) else {
+            return false;
+        };
         let mut suffix = &name[..len];
         loop {
             if self.contains_bytes(suffix) {
                 return true;
             }
-            let Some(dot) = suffix.iter().position(|byte| *byte == b'.') else { return false };
+            let Some(dot) = suffix.iter().position(|byte| *byte == b'.') else {
+                return false;
+            };
             suffix = &suffix[dot + 1..];
             if !suffix.contains(&b'.') {
                 return false;
@@ -285,7 +296,10 @@ fn decode_wire_name(wire: &[u8], mut offset: usize, name: &mut [u8; 253]) -> Opt
             0 => return (written != 0).then_some(written),
             1..=63 => {
                 let label = wire.get(offset + 1..offset + 1 + len)?;
-                if label.iter().any(|byte| *byte == b'.' || byte.is_ascii_whitespace()) {
+                if label
+                    .iter()
+                    .any(|byte| *byte == b'.' || byte.is_ascii_whitespace())
+                {
                     return None;
                 }
                 if written != 0 {
@@ -298,7 +312,9 @@ fn decode_wire_name(wire: &[u8], mut offset: usize, name: &mut [u8; 253]) -> Opt
             }
             192..=255 => {
                 pointers += 1;
-                if pointers > 16 { return None; }
+                if pointers > 16 {
+                    return None;
+                }
                 offset = ((len & 63) << 8) | usize::from(*wire.get(offset + 1)?);
             }
             _ => return None,
@@ -393,7 +409,14 @@ mod tests {
         filter.insert("one.example");
         assert_eq!(filter.set_bits, first);
         filter.insert("two.example");
-        assert_eq!(filter.set_bits, filter.words.iter().map(|word| word.count_ones() as usize).sum::<usize>());
+        assert_eq!(
+            filter.set_bits,
+            filter
+                .words
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+        );
         let before = filter.fill_ratio();
         let snapshot = filter.clone();
         filter.clear();
@@ -406,7 +429,11 @@ mod tests {
     #[test]
     fn probe_sequences_use_upper_bits_and_reject_truncated_names() {
         let mut filter = BloomFilter::with_capacity(64, 0.01);
-        let projections = |step| (0..filter.num_hashes()).map(|i| filter.probe_index(7, step, i)).collect::<Vec<_>>();
+        let projections = |step| {
+            (0..filter.num_hashes())
+                .map(|i| filter.probe_index(7, step, i))
+                .collect::<Vec<_>>()
+        };
         assert_ne!(projections(1), projections(1 | (1 << 40)));
         filter.insert("a.example");
         assert!(filter.contains_wire(b"\x01a\x07example\x00", 0));

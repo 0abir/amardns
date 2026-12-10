@@ -16,11 +16,13 @@ pub fn cron_stamp_path(db_path: &str) -> String {
 }
 
 pub(crate) fn trust_anchor_cache_path(db_path: &str) -> PathBuf {
-    parent(Path::new(db_path)).join("root-anchors.xml")
+    parent(Path::new(db_path)).join("root-anchors.signed")
 }
 
 fn parent(path: &Path) -> &Path {
-    path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -35,7 +37,12 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 pub(crate) fn schedule(db_path: &str) -> io::Result<()> {
     let marker = reset_marker(db_path);
     fs::create_dir_all(parent(&marker))?;
-    OpenOptions::new().write(true).create(true).truncate(false).open(&marker)?.sync_all()?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker)?
+        .sync_all()?;
     sync_parent(&marker)
 }
 
@@ -57,12 +64,18 @@ pub fn apply_pending(db_path: &str) -> io::Result<()> {
         remove_if_present(Path::new(&format!("{db_path}.tmp")))?;
     }
     remove_if_present(Path::new(&cron_stamp_path(db_path)))?;
-    remove_if_present(&trust_anchor_cache_path(db_path))?;
+    let anchors = trust_anchor_cache_path(db_path);
+    remove_if_present(&anchors)?;
+    remove_if_present(&anchors.with_extension("signed.tmp"))?;
+    remove_if_present(&anchors.with_extension("xml"))?;
 
     // Store the cutoff before removing the marker so a crash retries the reset.
     // Add one second to reject tokens issued in the same second as the wipe.
-    let cutoff = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_secs().saturating_add(1);
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_add(1);
     let temporary = format!("{db_path}.token_epoch.tmp");
     fs::write(&temporary, cutoff.to_string())?;
     File::open(&temporary)?.sync_all()?;
@@ -72,13 +85,20 @@ pub fn apply_pending(db_path: &str) -> io::Result<()> {
     remove_if_present(&marker)
 }
 
-pub(crate) fn token_epoch(db_path: &str) -> u64 {
-    fs::read_to_string(token_epoch_path(db_path))
-        .ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0)
+pub(crate) fn token_epoch(db_path: &str) -> io::Result<u64> {
+    match fs::read_to_string(token_epoch_path(db_path)) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
-pub(crate) fn restart_after_response() {
-    tokio::spawn(async {
+pub(crate) fn restart_after_response(operation: tokio::sync::OwnedMutexGuard<()>) {
+    tokio::spawn(async move {
+        let _operation = operation;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         #[cfg(unix)]
         if let Ok(binary) = std::env::current_exe() {
@@ -102,7 +122,10 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "amardns-reset-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir(&directory).unwrap();
         let db_path = directory.join("amardns.wal");
@@ -125,7 +148,7 @@ mod tests {
 
         assert!(runtime_files.iter().all(|path| !path.exists()));
         assert!(!reset_marker(db).exists());
-        assert!(token_epoch(db) > 0);
+        assert!(token_epoch(db).unwrap() > 0);
         assert_eq!(fs::read_to_string(cert).unwrap(), "deployment certificate");
         fs::write(&db_path, "new state").unwrap();
         apply_pending(db).unwrap();

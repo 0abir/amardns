@@ -81,7 +81,7 @@ impl<'a> DerElement<'a> {
         if input.len() < 2 {
             return Err("Truncated DER element header".to_string());
         }
-        let (len, header_len) = if input[1] & 0x80 == 0 {
+        let (len, header_len): (usize, usize) = if input[1] & 0x80 == 0 {
             (input[1] as usize, 2)
         } else {
             let num_octets = (input[1] & 0x7f) as usize;
@@ -95,17 +95,18 @@ impl<'a> DerElement<'a> {
             (l, 2 + num_octets)
         };
 
-        if input.len() < header_len + len {
+        let end = header_len.checked_add(len).ok_or("DER length overflow")?;
+        if input.len() < end {
             return Err(format!(
                 "DER element length ({}) exceeds remaining buffer ({})",
-                header_len + len,
+                end,
                 input.len()
             ));
         }
 
-        let full_bytes = &input[..header_len + len];
-        let content = &input[header_len..header_len + len];
-        let remainder = &input[header_len + len..];
+        let full_bytes = &input[..end];
+        let content = &input[header_len..end];
+        let remainder = &input[end..];
 
         Ok((
             DerElement {
@@ -134,7 +135,13 @@ impl<'a> DerElement<'a> {
 /// using pinned ICANN Root CA keys (RFC 7958 Section 3, RFC 5652).
 pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Result<(), String> {
     // 1. Parse top-level ContentInfo SEQUENCE
-    let (content_info, _) = DerElement::parse(p7s_bytes)?;
+    if xml_bytes.len() > 65536 || p7s_bytes.len() > 65536 {
+        return Err("IANA document exceeds size limit".into());
+    }
+    let (content_info, trailing) = DerElement::parse(p7s_bytes)?;
+    if !trailing.is_empty() {
+        return Err("Trailing CMS data".into());
+    }
     if content_info.tag != 0x30 {
         return Err("PKCS7 signature is not a valid DER SEQUENCE".to_string());
     }
@@ -160,6 +167,16 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
     }
 
     let sd_children = signed_data.children()?;
+    const CMS_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
+    const SHA256_OID: &[u8] = &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
+    const RSA_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+    let encapsulated = sd_children
+        .get(2)
+        .ok_or("Missing CMS content type")?
+        .children()?;
+    if encapsulated.len() != 1 || encapsulated[0].tag != 6 || encapsulated[0].content != CMS_DATA {
+        return Err("Expected detached CMS data".into());
+    }
     let certs_elem = sd_children
         .iter()
         .find(|c| c.tag == 0xA0)
@@ -183,6 +200,18 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
     }
     let signer_info = signer_infos[0];
     let si_children = signer_info.children()?;
+    for (index, expected) in [(2, SHA256_OID), (4, RSA_OID)] {
+        let algorithm = si_children
+            .get(index)
+            .ok_or("Missing CMS algorithm")?
+            .children()?;
+        if !algorithm
+            .first()
+            .is_some_and(|v| v.tag == 6 && v.content == expected)
+        {
+            return Err("Unsupported CMS signing algorithm".into());
+        }
+    }
 
     let signed_attrs = si_children
         .iter()
@@ -197,29 +226,32 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
     // 5. Verify messageDigest attribute in signedAttrs matches SHA-256(xml_bytes)
     let xml_hash = digest(&SHA256, xml_bytes);
     let mut found_digest = false;
-    let message_digest_oid = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04];
-
+    let mut found_type = false;
+    const MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 4];
+    const CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 3];
     for attr in signed_attrs.children()? {
-        let attr_parts = attr.children()?;
-        if attr_parts.len() >= 2
-            && attr_parts[0].tag == 0x06
-            && attr_parts[0].content == message_digest_oid
-        {
-            let set_children = attr_parts[1].children()?;
-            if !set_children.is_empty() && set_children[0].tag == 0x04 {
-                if set_children[0].content != xml_hash.as_ref() {
-                    return Err(
-                        "XML SHA-256 digest does not match S/MIME messageDigest".to_string()
-                    );
-                }
-                found_digest = true;
-                break;
-            }
+        let parts = attr.children()?;
+        if parts.len() != 2 || parts[0].tag != 6 || parts[1].tag != 0x31 {
+            return Err("Invalid CMS attribute".into());
         }
+        let (found, kind, value) = match parts[0].content {
+            MESSAGE_DIGEST => (&mut found_digest, 4, xml_hash.as_ref()),
+            CONTENT_TYPE => (&mut found_type, 6, CMS_DATA),
+            _ => continue,
+        };
+        let values = parts[1].children()?;
+        if *found || values.len() != 1 || values[0].tag != kind || values[0].content != value {
+            return Err(if parts[0].content == MESSAGE_DIGEST {
+                "XML SHA-256 digest does not match S/MIME messageDigest"
+            } else {
+                "CMS signed content type mismatch"
+            }
+            .into());
+        }
+        *found = true;
     }
-
-    if !found_digest {
-        return Err("messageDigest attribute not found in SignedAttributes".to_string());
+    if !found_digest || !found_type {
+        return Err("Missing CMS signed attribute".into());
     }
 
     // 6. Construct DER for SignedAttributes signature verification (replace tag 0xA0 with 0x31 SET OF per RFC 2315 / 5652)
@@ -230,64 +262,52 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
     let sid = si_children
         .get(1)
         .ok_or_else(|| "SignerInfo missing SID".to_string())?;
-    let sid_parts = sid.children().unwrap_or_default();
-    let sid_serial = sid_parts.iter().find(|p| p.tag == 0x02);
-
-    let mut signer_cert: Option<DerElement> = None;
-    for cert in &certs {
-        let x509_children = cert.children()?;
-        if x509_children.len() >= 3 {
-            let tbs = x509_children[0];
-            let tbs_children = tbs.children()?;
-            if let Some(cert_serial) = tbs_children.iter().find(|c| c.tag == 0x02) {
-                if let Some(target_serial) = sid_serial {
-                    if cert_serial.content == target_serial.content {
-                        signer_cert = Some(*cert);
-                        break;
-                    }
-                }
+    let sid_parts = sid.children()?;
+    if sid.tag != 0x30
+        || sid_parts.len() != 2
+        || sid_parts[0].tag != 0x30
+        || sid_parts[1].tag != 0x02
+    {
+        return Err("Expected CMS IssuerAndSerialNumber".into());
+    }
+    let mut leaf = None;
+    for cert in certs {
+        let (remaining, x509) = x509_parser::parse_x509_certificate(cert.full_bytes)
+            .map_err(|_| "Invalid CMS signer certificate")?;
+        if !remaining.is_empty() {
+            return Err("Trailing certificate data".into());
+        }
+        if x509.issuer().as_raw() == sid_parts[0].full_bytes
+            && x509.raw_serial() == sid_parts[1].content
+        {
+            if leaf.is_some() {
+                return Err("Ambiguous CMS signer certificate".into());
             }
+            leaf = Some(x509);
         }
     }
-
-    let leaf = signer_cert
-        .or_else(|| certs.iter().cloned().next_back())
-        .ok_or_else(|| "No signer certificate found".to_string())?;
-
-    let leaf_children = leaf.children()?;
-    if leaf_children.len() < 3 {
-        return Err("Invalid X.509 leaf certificate structure in PKCS7 container".to_string());
+    let leaf = leaf.ok_or("CMS signer issuer and serial do not match a certificate")?;
+    if !leaf.validity().is_valid()
+        || leaf.is_ca()
+        || !leaf
+            .key_usage()
+            .map_err(|e| e.to_string())?
+            .is_some_and(|ku| ku.value.digital_signature())
+        || !leaf
+            .extended_key_usage()
+            .map_err(|e| e.to_string())?
+            .is_some_and(|eku| eku.value.email_protection)
+    {
+        return Err("IANA signer certificate validity or key usage rejected".into());
     }
-
-    let leaf_tbs = leaf_children[0];
-    let leaf_sig_val = leaf_children[2];
-    let leaf_tbs_children = leaf_tbs.children()?;
-
-    // Extract leaf RSAPublicKey (PKCS#1 DER) from leaf SPKI
-    let leaf_spki = leaf_tbs_children
-        .iter()
-        .find(|c| {
-            if c.tag == 0x30 {
-                if let Ok(parts) = c.children() {
-                    if parts.len() == 2 && parts[0].tag == 0x30 && parts[1].tag == 0x03 {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
-        .ok_or_else(|| "Leaf certificate SubjectPublicKeyInfo not found".to_string())?;
-
-    let leaf_spki_parts = leaf_spki.children()?;
-    if leaf_spki_parts.len() < 2 || leaf_spki_parts[1].tag != 0x03 {
-        return Err("Invalid leaf SPKI structure".to_string());
+    let name_matches = leaf.subject().iter_email().any(|email| email.as_str().is_ok_and(|value| value.eq_ignore_ascii_case("dnssec@iana.org")))
+        || leaf.subject_alternative_name().map_err(|e| e.to_string())?.is_some_and(|san| san.value.general_names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::RFC822Name(value) if value.eq_ignore_ascii_case("dnssec@iana.org"))
+        }));
+    if !name_matches {
+        return Err("IANA signer identity does not match".into());
     }
-    let leaf_bit_string = leaf_spki_parts[1].content;
-    let leaf_rsa_pkcs1 = if !leaf_bit_string.is_empty() && leaf_bit_string[0] == 0x00 {
-        &leaf_bit_string[1..]
-    } else {
-        leaf_bit_string
-    };
+    let leaf_rsa_pkcs1 = leaf.public_key().subject_public_key.data.as_ref();
 
     // 8. Cryptographically verify SignedAttributes signature with Leaf RSAPublicKey
     let leaf_pubkey = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, leaf_rsa_pkcs1);
@@ -301,11 +321,8 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
         })?;
 
     // 9. Cryptographically verify Leaf certificate signature with Pinned ICANN Root CA (v1 or v2)
-    let leaf_sig_bytes = if !leaf_sig_val.content.is_empty() && leaf_sig_val.content[0] == 0x00 {
-        &leaf_sig_val.content[1..] // strip leading unused bits in BIT STRING
-    } else {
-        leaf_sig_val.content
-    };
+    let leaf_sig_bytes = leaf.signature_value.data.as_ref();
+    let leaf_tbs = leaf.tbs_certificate.as_ref();
 
     // Extract PKCS#1 RSAPublicKey from Root CA SPKIs
     fn extract_pkcs1_from_spki(spki_der: &[u8]) -> Result<&[u8], String> {
@@ -344,10 +361,7 @@ pub fn verify_iana_root_anchors_smime(xml_bytes: &[u8], p7s_bytes: &[u8]) -> Res
         ),
     ] {
         let root_pubkey = UnparsedPublicKey::new(alg, pkcs1_key);
-        if root_pubkey
-            .verify(leaf_tbs.full_bytes, leaf_sig_bytes)
-            .is_ok()
-        {
+        if root_pubkey.verify(leaf_tbs, leaf_sig_bytes).is_ok() {
             ca_verified = true;
             tracing::debug!("[dnssec] S/MIME signer verified against pinned {}", ca_name);
             break;

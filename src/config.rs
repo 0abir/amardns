@@ -22,6 +22,8 @@ pub struct Config {
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
     pub tls_enabled: bool,
+    pub trusted_proxies: Vec<ipnet::IpNet>,
+    pub trusted_client_ip_header: http::HeaderName,
 
     pub plain53_enabled: bool,
     pub plain53_host: String,
@@ -35,33 +37,41 @@ pub struct Config {
     pub rfc1035_8bit_labels: bool,
 }
 
-/// Parse a port number from the named environment variable.  If the variable
-/// is set but cannot be parsed as a valid, non-zero u16, a warning is printed
-/// to stderr and `default` is returned.  If the variable is absent, `default`
-/// is returned silently.
+/// Invalid explicit values are reported by startup validation.
 fn parse_port(var: &str, default: u16) -> u16 {
-    match env::var(var) {
-        Ok(val) => match val.trim().parse::<u16>() {
-            Ok(p) if p >= 1 => p,
-            Ok(_) => {
-                eprintln!(
-                    "WARNING: {} value '{}' is zero, which is not a usable port. \
-                     Falling back to default {}.",
-                    var, val, default
-                );
-                default
-            }
-            Err(_) => {
-                eprintln!(
-                    "WARNING: {} value '{}' is not a valid port number (1-65535). \
-                     Falling back to default {}.",
-                    var, val, default
-                );
-                default
-            }
-        },
-        Err(_) => default,
-    }
+    env::var(var)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(default)
+}
+
+const TOTAL_MEMORY_VARS: &[&str] = &["TOTAL_MEM_CAP", "TOTAL_CAP_MB", "MAX_RAM_MB"];
+const BASE_MEMORY_VARS: &[&str] = &["BASE_MEM", "BASE_MEM_MB", "BASELINE_RAM_MB"];
+
+fn memory_setting(
+    names: &[&str],
+    range: std::ops::RangeInclusive<f64>,
+    default: f64,
+) -> Result<f64, String> {
+    let Some((name, value)) = names
+        .iter()
+        .find_map(|name| env::var(name).ok().map(|value| (name, value)))
+    else {
+        return Ok(default);
+    };
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| range.contains(value))
+        .ok_or_else(|| {
+            format!(
+                "{name} must be in the range {}..={} MiB",
+                range.start(),
+                range.end()
+            )
+        })
 }
 
 fn parse_domain_list(var_names: &[&str]) -> Vec<String> {
@@ -80,7 +90,53 @@ fn parse_domain_list(var_names: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
+fn parse_trusted_proxies() -> Result<Vec<ipnet::IpNet>, String> {
+    let value = env::var("TRUSTED_PROXY_CIDRS").unwrap_or_default();
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|net| {
+            net.parse::<ipnet::IpNet>()
+                .or_else(|_| net.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                .map_err(|_| "TRUSTED_PROXY_CIDRS contains an invalid IP or network".to_string())
+        })
+        .collect()
+}
+
+fn trusted_client_ip_header() -> Result<http::HeaderName, String> {
+    let value = env::var("TRUSTED_CLIENT_IP_HEADER").unwrap_or_else(|_| "fly-client-ip".into());
+    value
+        .trim()
+        .parse()
+        .map_err(|_| "TRUSTED_CLIENT_IP_HEADER is invalid".into())
+}
+
+/// Check the requested transport mode without requiring any deployment credentials.
+pub fn validate_hybrid_tls() -> Result<(), &'static str> {
+    match env::var("HYBRID_TLS") {
+        Err(env::VarError::NotPresent) => Ok(()),
+        Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => Ok(()),
+        Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => {
+            if cfg!(feature = "hybrid-tls") {
+                Ok(())
+            } else {
+                Err("HYBRID_TLS requires a binary built with the hybrid-tls feature")
+            }
+        }
+        _ => Err("HYBRID_TLS must be true, false, 1, or 0"),
+    }
+}
+
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            db_path: ":memory:".into(),
+            ..Self::from_env()
+        }
+    }
+
     pub fn from_env() -> Self {
         let sb_env = env::var("SAFE_BROWSING_KEYS")
             .or_else(|_| env::var("SAFE_BROWSING_KEY"))
@@ -132,21 +188,9 @@ impl Config {
         let plain53_host = env::var("PLAIN53_HOST").unwrap_or_else(|_| "::".to_string());
         let plain53_udp_host = env::var("PLAIN53_UDP_HOST").unwrap_or_else(|_| "::".to_string());
 
-        let total_mem_cap = env::var("TOTAL_MEM_CAP")
-            .or_else(|_| env::var("TOTAL_CAP_MB"))
-            .or_else(|_| env::var("MAX_RAM_MB"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|&v| (50.0..=16384.0).contains(&v))
-            .unwrap_or(200.0);
-
-        let base_mem = env::var("BASE_MEM")
-            .or_else(|_| env::var("BASE_MEM_MB"))
-            .or_else(|_| env::var("BASELINE_RAM_MB"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|&v| (0.0..=8192.0).contains(&v))
-            .unwrap_or(40.0);
+        let total_mem_cap =
+            memory_setting(TOTAL_MEMORY_VARS, 50.0..=16384.0, 200.0).unwrap_or(200.0);
+        let base_mem = memory_setting(BASE_MEMORY_VARS, 0.0..=8192.0, 40.0).unwrap_or(40.0);
 
         let doq_port = parse_port("DOQ_PORT", dot_port);
         let doq_enabled = env::var("DOQ_ENABLED")
@@ -178,6 +222,9 @@ impl Config {
             tls_cert_path,
             tls_key_path,
             tls_enabled,
+            trusted_proxies: parse_trusted_proxies().unwrap_or_default(),
+            trusted_client_ip_header: trusted_client_ip_header()
+                .unwrap_or_else(|_| http::HeaderName::from_static("fly-client-ip")),
 
             plain53_enabled: env::var("PLAIN53_ENABLED")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
@@ -201,35 +248,60 @@ impl Config {
     /// `"WARNING:"` so callers can distinguish severity.
     pub fn validate(&self) -> Vec<String> {
         let mut issues: Vec<String> = Vec::new();
-
-        // ── PORT ────────────────────────────────────────────────────────────
-        if let Ok(raw) = env::var("PORT") {
-            let trimmed = raw.trim();
-            if trimmed.parse::<u16>().map_or(true, |p| p == 0) {
-                issues.push(format!(
-                    "ERROR: PORT value '{}' is not in the valid range 1-65535; using default 443.",
-                    raw
-                ));
+        for result in [
+            memory_setting(TOTAL_MEMORY_VARS, 50.0..=16384.0, 200.0),
+            memory_setting(BASE_MEMORY_VARS, 0.0..=8192.0, 40.0),
+        ] {
+            if let Err(error) = result {
+                issues.push(format!("ERROR: {error}"));
             }
         }
+        if self.base_mem >= self.total_mem_cap {
+            issues.push("ERROR: BASE_MEM must be smaller than TOTAL_MEM_CAP.".into());
+        }
+        if let Err(error) = parse_trusted_proxies() {
+            issues.push(format!("ERROR: {error}"));
+        }
+        if let Err(error) = trusted_client_ip_header() {
+            issues.push(format!("ERROR: {error}"));
+        }
+        if self.tls_cert_path.is_some() != self.tls_key_path.is_some() {
+            issues
+                .push("ERROR: TLS_CERT_PATH and TLS_KEY_PATH must be configured together.".into());
+        }
 
-        // ── DOT_PORT ────────────────────────────────────────────────────────
-        if let Ok(raw) = env::var("DOT_PORT") {
-            let trimmed = raw.trim();
-            if trimmed.parse::<u16>().map_or(true, |p| p == 0) {
-                issues.push(format!(
-                    "ERROR: DOT_PORT value '{}' is not in the valid range 1-65535; using default 853.",
-                    raw
-                ));
+        for var in ["PORT", "DOT_PORT", "DOQ_PORT", "DOH3_PORT"] {
+            if let Ok(raw) = env::var(var)
+                && !raw.trim().parse::<u16>().is_ok_and(|port| port != 0)
+            {
+                issues.push(format!("ERROR: {var} must be in the range 1-65535."));
             }
+        }
+        for var in [
+            "TLS_ENABLED",
+            "PLAIN53_ENABLED",
+            "DOQ_ENABLED",
+            "DOH3_ENABLED",
+        ] {
+            if let Ok(value) = env::var(var)
+                && !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "true" | "1"
+                )
+            {
+                issues.push(format!("ERROR: {var} must be true, false, 1, or 0."));
+            }
+        }
+        if let Err(error) = validate_hybrid_tls() {
+            issues.push(format!("ERROR: {error}"));
         }
 
         // ── DNS_MASTER_KEY ──────────────────────────────────────────────────
-        if self.dns_master_key.is_empty() {
+        if self.dns_master_key.trim().is_empty() {
             issues.push(
                 "ERROR: DNS_MASTER_KEY is not set. The server cannot authenticate administrative requests.".to_string(),
             );
-        } else if self.dns_master_key.starts_with("CHANGE_ME") {
+        } else if self.dns_master_key.trim().starts_with("CHANGE_ME") {
             issues.push(
                 "ERROR: DNS_MASTER_KEY starts with 'CHANGE_ME'. Please set a strong, unique master key.".to_string(),
             );
@@ -273,23 +345,57 @@ impl Config {
             ));
         }
 
-        // ── TLS ─────────────────────────────────────────────────────────────
-        if self.tls_enabled {
-            if self.tls_cert_path.is_none() {
-                issues.push(
-                    "ERROR: TLS_ENABLED is true but TLS_CERT_PATH is not set or is empty."
-                        .to_string(),
-                );
-            }
-            if self.tls_key_path.is_none() {
-                issues.push(
-                    "ERROR: TLS_ENABLED is true but TLS_KEY_PATH is not set or is empty."
-                        .to_string(),
-                );
-            }
+        if self.tls_enabled && self.get_effective_tls_paths().is_none() {
+            issues.push("ERROR: TLS_ENABLED requires a certificate and private key. Set TLS_CERT_PATH and TLS_KEY_PATH.".into());
         }
 
         issues
+    }
+
+    /// Bound concurrent clients per listener in proportion to the configured memory budget.
+    pub fn connection_limit(&self) -> usize {
+        (self.total_mem_cap as usize / 4).clamp(12, 256)
+    }
+
+    pub fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.trusted_proxies.iter().any(|net| net.contains(&ip))
+    }
+
+    pub fn forwarded_client_ip(
+        &self,
+        headers: &http::HeaderMap,
+        peer: std::net::SocketAddr,
+    ) -> std::net::IpAddr {
+        let peer = peer.ip().to_canonical();
+        if !self.is_trusted_proxy(peer) {
+            return peer;
+        }
+        let mut forwarded = headers.get_all(&self.trusted_client_ip_header).iter();
+        let Some(value) = forwarded.next().and_then(|v| v.to_str().ok()) else {
+            return peer;
+        };
+        if forwarded.next().is_some() {
+            return peer;
+        }
+        if self.trusted_client_ip_header.as_str() == "x-forwarded-for" {
+            let mut current = peer;
+            for hop in value.rsplit(',') {
+                if !self.is_trusted_proxy(current) {
+                    break;
+                }
+                let Ok(addr) = hop.trim().parse::<std::net::IpAddr>() else {
+                    return peer;
+                };
+                current = addr.to_canonical();
+            }
+            return current;
+        }
+        value
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.to_canonical())
+            .unwrap_or(peer)
     }
 
     /// Returns `true` when the server is configured for private (authenticated)
@@ -347,18 +453,21 @@ impl Config {
     pub fn get_effective_tls_paths(&self) -> Option<(String, String)> {
         // 1. Check explicitly configured paths
         if let (Some(cert), Some(key)) = (&self.tls_cert_path, &self.tls_key_path) {
-            if std::path::Path::new(cert).exists() && std::path::Path::new(key).exists() {
-                return Some((cert.clone(), key.clone()));
-            }
+            return Some((cert.clone(), key.clone()));
         }
         // 2. Check /data/ persistent mount
         if std::path::Path::new("/data/cert.pem").exists()
-            && std::path::Path::new("/data/key.pem").exists()
+            || std::path::Path::new("/data/key.pem").exists()
         {
             return Some(("/data/cert.pem".to_string(), "/data/key.pem".to_string()));
         }
+        if std::path::Path::new("/certs/cert.pem").exists()
+            || std::path::Path::new("/certs/key.pem").exists()
+        {
+            return Some(("/certs/cert.pem".to_string(), "/certs/key.pem".to_string()));
+        }
         // 3. Check local root directory
-        if std::path::Path::new("cert.pem").exists() && std::path::Path::new("key.pem").exists() {
+        if std::path::Path::new("cert.pem").exists() || std::path::Path::new("key.pem").exists() {
             return Some(("cert.pem".to_string(), "key.pem".to_string()));
         }
         None
@@ -368,6 +477,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_ip_requires_configured_peer_and_header() {
+        let mut config = Config::for_test();
+        config.trusted_proxies = vec!["10.12.0.0/24".parse().unwrap()];
+        let proxy: std::net::SocketAddr = "10.12.0.1:1234".parse().unwrap();
+        let client: std::net::SocketAddr = "192.0.2.123:99".parse().unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("fly-client-ip", "192.0.2.123".parse().unwrap());
+        assert_eq!(config.forwarded_client_ip(&headers, proxy), client.ip());
+        assert_eq!(config.forwarded_client_ip(&headers, client), client.ip());
+        config.trusted_client_ip_header = http::HeaderName::from_static("x-forwarded-for");
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 192.0.2.123, 10.12.0.2".parse().unwrap(),
+        );
+        assert_eq!(config.forwarded_client_ip(&headers, proxy), client.ip());
+        headers.append("x-forwarded-for", "10.12.0.2".parse().unwrap());
+        assert_eq!(config.forwarded_client_ip(&headers, proxy), proxy.ip());
+    }
 
     #[test]
     fn test_is_host_allowed_shield_fly_dev() {

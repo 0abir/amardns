@@ -170,6 +170,9 @@ pub struct AppState {
     pub feed_whitelist: RwLock<FeedWhitelist>,
     pub fingerprint: crate::security::heuristics::ClientFingerprintTracker,
     pub custom_blocklist: RwLock<HashMap<String, BlockEntry>>,
+    pub observed_blocks: RwLock<HashMap<String, BlockEntry>>,
+    pub block_observations_revision: AtomicU64,
+    pub whitelist_hits_revision: AtomicU64,
     pub custom_whitelist: RwLock<HashSet<String>>,
     pub custom_bypasslist: RwLock<HashSet<String>>,
     pub instant_block_enabled: AtomicBool,
@@ -228,10 +231,26 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        Self::try_new(config).expect("could not recover resolver state")
+    }
+
+    pub fn try_new(config: Config) -> std::io::Result<Self> {
         let wal = WalStorage::new(&config.db_path);
-        let (raw_blocklist, raw_whitelist, raw_bypasslist, raw_instant_enabled, raw_instant_sources) = wal.load_lists();
-        let is_private = config.access_mode_is_private();
-        let token_epoch = crate::factory_reset::token_epoch(&config.db_path);
+        let crate::storage::wal::WalSnapshot {
+            blocks: raw_blocklist,
+            mut block_metadata,
+            whitelist: raw_whitelist,
+            bypass: raw_bypasslist,
+            instant_enabled: raw_instant_enabled,
+            instant_sources: raw_instant_sources,
+            schedules,
+            private_mode,
+            blocking_enabled,
+            ttl_guard_enabled,
+            ..
+        } = wal.recover()?;
+        let is_private = private_mode.unwrap_or_else(|| config.access_mode_is_private());
+        let token_epoch = crate::factory_reset::token_epoch(&config.db_path)?;
         let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -241,14 +260,16 @@ impl AppState {
         for domain in raw_blocklist {
             custom_blocklist.insert(
                 domain.clone(),
-                BlockEntry {
-                    domain: domain.clone(),
-                    reason: "manual".to_string(),
-                    source: "manual".to_string(),
-                    tag: "MANUAL".to_string(),
-                    auto: false,
-                    created_at: now,
-                },
+                block_metadata
+                    .remove(&domain)
+                    .unwrap_or_else(|| BlockEntry {
+                        domain: domain.clone(),
+                        reason: "manual".to_string(),
+                        source: "manual".to_string(),
+                        tag: "MANUAL".to_string(),
+                        auto: false,
+                        created_at: now,
+                    }),
             );
         }
 
@@ -274,6 +295,9 @@ impl AppState {
 
         let heatmap = HashMap::new();
 
+        let cache_capacity = ((config.total_mem_cap / 200.0) * 150_000.0)
+            .round()
+            .clamp(10_000.0, 500_000.0) as u64;
         let initial_decisions = vec![ConfigDecision {
             t: now,
             decision: "system_boot_tuning".to_string(),
@@ -285,7 +309,7 @@ impl AppState {
                 "lbMode": { "from": "COLD_BOOT", "to": "FAST" },
                 "hedgeDelay": { "from": "-", "to": "8ms / 20ms" },
                 "circuitBreaker": { "from": "-", "to": "45% threshold" },
-                "cacheWireCap": { "from": "-", "to": "150,000 entries" }
+                "cacheWireCap": { "from": "-", "to": format!("{cache_capacity} entries") }
             }),
         }];
 
@@ -299,21 +323,29 @@ impl AppState {
 
         let initial_queries = Vec::new();
 
+        let dnssec_anchors = crate::dns::dnssec::TrustAnchorStore::new();
+        if config.db_path != ":memory:"
+            && !config.db_path.is_empty()
+            && let Some(path) =
+                crate::factory_reset::trust_anchor_cache_path(&config.db_path).to_str()
+        {
+            dnssec_anchors.load_from_cache(path);
+        }
         let safe_browsing = SafeBrowsingClient::new(config.safe_browsing_keys.clone());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let cache_capacity = ((config.total_mem_cap / 200.0) * 150_000.0)
-            .round()
-            .clamp(10_000.0, 500_000.0) as u64;
         let neg_capacity = ((config.total_mem_cap / 200.0) * 20_000.0)
             .round()
             .clamp(2_000.0, 100_000.0) as u64;
 
-        Self {
+        Ok(Self {
             threat_bloom: RwLock::new(BloomFilter::for_threat_budget(config.total_mem_cap)),
             config,
             feed_whitelist: RwLock::new(FeedWhitelist::new()),
             fingerprint: crate::security::heuristics::ClientFingerprintTracker::new(),
             custom_blocklist: RwLock::new(custom_blocklist),
+            observed_blocks: RwLock::new(HashMap::new()),
+            block_observations_revision: AtomicU64::new(0),
+            whitelist_hits_revision: AtomicU64::new(0),
             custom_whitelist: RwLock::new(custom_whitelist),
             custom_bypasslist: RwLock::new(custom_bypasslist),
             instant_block_enabled: AtomicBool::new(raw_instant_enabled),
@@ -328,7 +360,7 @@ impl AppState {
             metrics: Metrics::new(),
             wal,
             safe_browsing,
-            blocking_enabled: AtomicBool::new(true),
+            blocking_enabled: AtomicBool::new(blocking_enabled.unwrap_or(true)),
             is_private_mode: AtomicBool::new(is_private),
             recent_actions: RwLock::new(initial_actions),
             recent_anomalies: RwLock::new(initial_anomalies),
@@ -355,8 +387,8 @@ impl AppState {
                 format!("canary-{:x}.amardns.internal", ts & 0xFFFFFFFF)
             },
             canary_hits: AtomicU64::new(0),
-            ttl_guard_enabled: AtomicBool::new(true),
-            schedule_store: ScheduleStore::new(),
+            ttl_guard_enabled: AtomicBool::new(ttl_guard_enabled.unwrap_or(true)),
+            schedule_store: ScheduleStore::from_rules(schedules),
             ttl_learner: TtlLearner::new(),
             log_broadcaster: {
                 let (tx, _) = tokio::sync::broadcast::channel(256);
@@ -364,14 +396,14 @@ impl AppState {
             },
             last_sse_broadcast_ms: AtomicU64::new(0),
             is_feed_syncing: AtomicBool::new(false),
-            dnssec_anchors: crate::dns::dnssec::TrustAnchorStore::global().clone(),
+            dnssec_anchors,
             token_revocation_epoch: AtomicU64::new(token_epoch),
             factory_reset_token: parking_lot::Mutex::new(None),
             revoked_tokens: RwLock::new(HashSet::new()),
             shutdown_tx,
             shutdown_rx,
             prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
-        }
+        })
     }
 
     /// Asynchronously synchronizes the latest IANA Root Zone Trust Anchors from https://data.iana.org/root-anchors/root-anchors.xml
@@ -381,8 +413,14 @@ impl AppState {
             .build()
             .unwrap_or_default();
         let cache_path = crate::factory_reset::trust_anchor_cache_path(&self.config.db_path);
-        if let Err(error) = self.dnssec_anchors.sync_from_iana(&client, cache_path.to_str()).await {
-            tracing::warn!("[dnssec] Retaining current trust anchors after refresh failed: {error}");
+        if let Err(error) = self
+            .dnssec_anchors
+            .sync_from_iana(&client, cache_path.to_str())
+            .await
+        {
+            tracing::warn!(
+                "[dnssec] Retaining current trust anchors after refresh failed: {error}"
+            );
         }
     }
 
@@ -568,36 +606,30 @@ impl AppState {
 
         // 1. Exact Whitelist (Absolute highest priority: Explicit domain whitelist always wins)
         if self.is_exact_whitelisted(&clean) {
-            let overridden_block = self.schedule_store.is_blocked_now(&clean)
+            let overridden_block = self
+                .schedule_store
+                .is_blocked_now(&clean)
                 .map(|_| "Scheduled block")
                 .or_else(|| self.is_exact_custom_blocked(&clean).map(|_| "Exact block"))
-                .or_else(|| self.is_wildcard_custom_blocked(&clean).map(|_| "Wildcard block"));
+                .or_else(|| {
+                    self.is_wildcard_custom_blocked(&clean)
+                        .map(|_| "Wildcard block")
+                });
             self.record_whitelist_hit(clean, overridden_block);
             return (false, false, "whitelisted");
         }
 
-        // 2. Fast-Path Negative Absorber (Intercepts repeating ad/telemetry bursts in <10µs)
-        if let Some((reason, is_nx)) = self.fast_neg_filter.get(&clean) {
-            self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
-            self.metrics.fast_neg_hits.fetch_add(1, Ordering::Relaxed);
-            return (true, is_nx, reason);
-        }
-
-        // 2b. Feature 9: Scheduled Blocking — time-based rules
+        // Scheduled rules are evaluated against the current time on every request.
         if let Some(_reason) = self.schedule_store.is_blocked_now(&clean) {
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
             self.metrics.schedule_blocks.fetch_add(1, Ordering::Relaxed);
-            self.fast_neg_filter
-                .insert(clean.clone(), ("schedule_block", false));
+            self.record_detected_block(&clean, "schedule_block");
             return (true, false, "schedule_block");
         }
 
         // 3. Exact Block (Punches a hole right through wildcard whitelists!)
         if let Some(reason) = self.is_exact_blocked(&clean) {
-            if reason != "threat_feed_abir" {
-                self.fast_neg_filter.insert(clean.clone(), (reason, true));
-                self.record_detected_block(&clean, reason);
-            }
+            self.record_detected_block(&clean, reason);
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
             self.log_action(
                 if reason == "threat_feed_abir" {
@@ -612,14 +644,15 @@ impl AppState {
 
         // 4. Wildcard Whitelist (Protects all other subdomains under *.whitelist)
         if self.is_wildcard_whitelisted(&clean) {
-            let overridden_block = self.is_wildcard_custom_blocked(&clean).map(|_| "Wildcard block");
+            let overridden_block = self
+                .is_wildcard_custom_blocked(&clean)
+                .map(|_| "Wildcard block");
             self.record_whitelist_hit(clean, overridden_block);
             return (false, false, "whitelist_feed");
         }
 
         // 5. Custom Wildcard Blocklist (e.g. *.tiktok.com)
         if let Some(reason) = self.is_wildcard_custom_blocked(&clean) {
-            self.fast_neg_filter.insert(clean.clone(), (reason, true));
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
             self.record_detected_block(&clean, reason);
             self.log_action("custom_block", &clean);
@@ -629,8 +662,17 @@ impl AppState {
         // 6. Global Threat Feed Bloom Filter (Ultra-fast ~30ns check before running heavy heuristics!)
         if self.is_threat_parent(&clean) {
             self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
+            self.record_detected_block(&clean, "threat_feed_abir");
             self.log_action("feed_block", &clean);
             return (true, true, "threat_feed_abir");
+        }
+
+        // Cached heuristic verdicts follow all explicit and feed policies.
+        if let Some((reason, is_nx)) = self.fast_neg_filter.get(&clean) {
+            self.metrics.threat_blocks.fetch_add(1, Ordering::Relaxed);
+            self.metrics.fast_neg_hits.fetch_add(1, Ordering::Relaxed);
+            self.record_detected_block(&clean, reason);
+            return (true, is_nx, reason);
         }
 
         // 7. Heuristic Lookalike & Typosquat Detection
@@ -769,8 +811,7 @@ impl AppState {
             return false;
         }
 
-        // 2. Fast-Path Negative Filter
-        if self.fast_neg_filter.get(&clean).is_some() {
+        if self.schedule_store.is_blocked_now(&clean).is_some() {
             return true;
         }
 
@@ -791,6 +832,11 @@ impl AppState {
 
         // 6. Global Threat Feed Bloom Filter
         if self.is_threat_parent(&clean) {
+            return true;
+        }
+
+        // 2. Fast-Path Negative Filter
+        if self.fast_neg_filter.get(&clean).is_some() {
             return true;
         }
 
@@ -901,7 +947,11 @@ impl AppState {
     }
 
     /// Compiles instant blocklist sources (fetching raw URLs concurrently and normalizing wildcard/apex rules).
-    pub async fn compile_instant_blocklist(&self, sources: Vec<String>, persist: bool) -> Result<(usize, usize), String> {
+    pub async fn compile_instant_blocklist(
+        &self,
+        sources: Vec<String>,
+        persist: bool,
+    ) -> Result<(usize, usize), String> {
         const MAX_SOURCES: usize = 32;
         const MAX_RULES: usize = 200_000;
         if sources.len() > MAX_RULES {
@@ -949,7 +999,9 @@ impl AppState {
                     });
                 }
                 while let Some(result) = set.join_next().await {
-                    let body = result.ok().flatten()
+                    let body = result
+                        .ok()
+                        .flatten()
                         .ok_or("Instant blocklist source failed or exceeded 4 MiB")?;
                     for rule in body.lines().filter_map(normalize_instant_block_line) {
                         if rule.contains('*') {
@@ -969,7 +1021,8 @@ impl AppState {
         let total_sources = valid_sources.len();
 
         if persist {
-            self.wal.save_instant_block_sources(&valid_sources)
+            self.wal
+                .save_instant_block_sources(&valid_sources)
                 .map_err(|error| format!("Could not persist instant blocklist sources: {error}"))?;
         }
 
@@ -1001,7 +1054,9 @@ impl AppState {
     }
 
     fn is_exact_custom_blocked(&self, domain: &str) -> Option<&'static str> {
-        self.custom_blocklist.read().get(domain)
+        self.custom_blocklist
+            .read()
+            .get(domain)
             .filter(|entry| !entry.domain.contains('*'))
             .map(|entry| Self::block_reason_tag(&entry.reason))
     }
@@ -1048,7 +1103,9 @@ impl AppState {
                 rules.contains(parent)
                     || wildcard_key(parent, &mut wildcard).is_some_and(|key| rules.contains(key))
             })
-            || rules.iter().any(|rule| rule.contains('*') && domain_matches_pattern(rule, domain))
+            || rules
+                .iter()
+                .any(|rule| rule.contains('*') && domain_matches_pattern(rule, domain))
     }
 
     pub fn is_wildcard_custom_blocked(&self, domain: &str) -> Option<&'static str> {
@@ -1058,13 +1115,16 @@ impl AppState {
         }
         let mut wildcard = [0; 255];
         for parent in parent_domains(domain) {
-            if let Some(entry) = rules.get(parent).or_else(|| {
-                wildcard_key(parent, &mut wildcard).and_then(|key| rules.get(key))
-            }) {
+            if let Some(entry) = rules
+                .get(parent)
+                .or_else(|| wildcard_key(parent, &mut wildcard).and_then(|key| rules.get(key)))
+            {
                 return Some(Self::block_reason_tag(&entry.reason));
             }
         }
-        rules.iter().find(|(rule, _)| rule.contains('*') && domain_matches_pattern(rule, domain))
+        rules
+            .iter()
+            .find(|(rule, _)| rule.contains('*') && domain_matches_pattern(rule, domain))
             .map(|(_, entry)| Self::block_reason_tag(&entry.reason))
     }
 
@@ -1093,15 +1153,20 @@ impl AppState {
 
     fn is_threat_parent(&self, domain: &str) -> bool {
         let filter = self.threat_bloom.read();
-        parent_domains(domain).any(|parent| filter.contains(parent) || filter.contains_wildcard(parent))
+        parent_domains(domain)
+            .any(|parent| filter.contains(parent) || filter.contains_wildcard(parent))
     }
 
     fn record_whitelist_hit(&self, domain: String, overridden_block: Option<&'static str>) {
-        let timestamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs();
+        self.whitelist_hits_revision.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let mut hits = self.recent_whitelist_hits.write();
         if let Some(last) = hits.back_mut()
-            && last.domain == domain && last.overridden_block == overridden_block
+            && last.domain == domain
+            && last.overridden_block == overridden_block
         {
             last.timestamp = timestamp;
             return;
@@ -1109,29 +1174,17 @@ impl AppState {
         if hits.len() == RECENT_WHITELIST_HIT_LIMIT {
             hits.pop_front();
         }
-        hits.push_back(WhitelistHit { domain, timestamp, overridden_block });
+        hits.push_back(WhitelistHit {
+            domain,
+            timestamp,
+            overridden_block,
+        });
     }
 
     pub fn record_heatmap(&self, domain: &str) {
         let clean = domain.trim_end_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return;
-        }
-        self.brain.train(&clean, false, 0);
-        self.brain.fp_suppressions.fetch_add(1, Ordering::Relaxed);
-        let cycles = self.brain.training_cycles.load(Ordering::Relaxed);
-        if self.brain.recent_decisions.read().len() < 30 || cycles.is_multiple_of(10) {
-            let (feats, ent) = self.brain.extract_features(&clean);
-            let (score, _) = self.brain.evaluate_internal(&clean);
-            self.brain.record_decision(
-                &clean,
-                ent,
-                score,
-                feats,
-                "ALLOW_SAFE",
-                "reputation_reinforced",
-                "Safe domain resolution rewarded; threat score reduced; 0ms local response",
-            );
         }
         let now_sec = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1161,27 +1214,28 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
-        self.brain.train(&clean, true, 3);
-
         // Do not record internal negative cache loops
         if reason == "cache" || reason == "NEG_HIT" {
             return;
         }
 
-        let mut guard = self.custom_blocklist.write();
-        // Bounded capacity: evict oldest non-manual entry if capacity is reached
-        if guard.len() >= 2000 && !guard.contains_key(&clean) {
-            if let Some((oldest_key, _)) = guard
-                .iter()
-                .filter(|(_, v)| v.source != "manual")
-                .min_by_key(|(_, v)| v.created_at)
-                .map(|(k, v)| (k.clone(), v.created_at))
-            {
-                guard.remove(&oldest_key);
-            } else if guard.len() >= 2500 {
-                return;
-            }
+        let mut guard = self.observed_blocks.write();
+        if let Some(entry) = guard.get_mut(&clean)
+            && entry.reason == reason
+        {
+            return;
         }
+        if guard.len() >= 256
+            && !guard.contains_key(&clean)
+            && let Some(oldest) = guard
+                .values()
+                .min_by_key(|entry| entry.created_at)
+                .map(|entry| entry.domain.clone())
+        {
+            guard.remove(&oldest);
+        }
+        self.block_observations_revision
+            .fetch_add(1, Ordering::Relaxed);
         let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1193,6 +1247,8 @@ impl AppState {
             || reason.contains("typosquat")
         {
             ("AI", "ai", true)
+        } else if reason == "schedule_block" {
+            ("SCHEDULE", "schedule", false)
         } else if reason.contains("instant") {
             ("FEED", "instant", false)
         } else if reason.contains("rebind") || reason.contains("REBIND") {
@@ -1209,14 +1265,17 @@ impl AppState {
             ("FEED", "system", false)
         };
 
-        guard.entry(clean.clone()).or_insert_with(|| BlockEntry {
-            domain: clean,
-            reason: reason.to_string(),
-            source: source.to_string(),
-            tag: tag.to_string(),
-            auto,
-            created_at: now,
-        });
+        guard.insert(
+            clean.clone(),
+            BlockEntry {
+                domain: clean,
+                reason: reason.to_string(),
+                source: source.to_string(),
+                tag: tag.to_string(),
+                auto,
+                created_at: now,
+            },
+        );
     }
 
     /// Convenience wrapper for the DNS hot-path: checks the rate limiter with an optional
@@ -1292,7 +1351,8 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// Yields parent names without copying, excluding the top-level label.
 fn parent_domains(domain: &str) -> impl Iterator<Item = &str> {
     let last_dot = domain.rfind('.').unwrap_or(0);
-    domain.match_indices('.')
+    domain
+        .match_indices('.')
         .take_while(move |(dot, _)| *dot < last_dot)
         .map(|(dot, _)| &domain[dot + 1..])
 }
@@ -1371,7 +1431,9 @@ pub fn normalize_instant_block_line(raw: &str) -> Option<String> {
     if h.is_empty() || h.contains(' ') || h.len() > 253 {
         return None;
     }
-    if h.chars().any(|c| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '_' && c != '*') {
+    if h.chars()
+        .any(|c| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '_' && c != '*')
+    {
         return None;
     }
     Some(h)
@@ -1384,14 +1446,26 @@ pub fn normalize_blocklist_line(raw: &str) -> Option<String> {
 
 fn blocklist_domain(raw: &str) -> Option<&str> {
     let mut domain = raw.trim();
-    if matches!(domain.as_bytes().first()?, b'#' | b'!' | b'@' | b';' | b'/' | b'[' | b'$') {
+    if matches!(
+        domain.as_bytes().first()?,
+        b'#' | b'!' | b'@' | b';' | b'/' | b'[' | b'$'
+    ) {
         return None;
     }
-    domain = domain.strip_prefix("||").or_else(|| domain.strip_prefix('|')).unwrap_or(domain);
-    domain = domain.strip_prefix("*.").or_else(|| domain.strip_prefix('*')).unwrap_or(domain);
+    domain = domain
+        .strip_prefix("||")
+        .or_else(|| domain.strip_prefix('|'))
+        .unwrap_or(domain);
+    domain = domain
+        .strip_prefix("*.")
+        .or_else(|| domain.strip_prefix('*'))
+        .unwrap_or(domain);
     domain = domain.split_once('$').map_or(domain, |(before, _)| before);
     domain = domain.strip_suffix('^').unwrap_or(domain);
-    if domain.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("local=/")) {
+    if domain
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("local=/"))
+    {
         domain = &domain[7..];
     }
     domain = domain.strip_suffix('/').unwrap_or(domain);
@@ -1406,10 +1480,16 @@ fn blocklist_domain(raw: &str) -> Option<&str> {
 }
 
 fn valid_feed_name(domain: &str) -> bool {
-    domain.len() <= 253 && domain.contains('.') && domain.split('.').all(|label| {
-        !label.is_empty() && label.len() <= 63 && !label.starts_with('-')
-            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    })
+    domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
 }
 
 fn feed_is_complete(received: usize, expected: usize, previous: usize) -> bool {
@@ -1453,13 +1533,25 @@ impl AppState {
             now_sec
         );
 
-        async fn fetch_feed_text(client: &reqwest::Client, url: String, limit: usize) -> Option<String> {
+        async fn fetch_feed_text(
+            client: &reqwest::Client,
+            url: String,
+            limit: usize,
+        ) -> Option<String> {
             let response = client.get(url).send().await.ok()?;
             crate::http_client::bounded_text(response, limit).await
         }
 
-        async fn fetch_block_feed(client: &reqwest::Client, url: String, total_memory_mib: f64) -> Result<(BloomFilter, usize), String> {
-            let response = client.get(url).send().await.map_err(|error| error.to_string())?;
+        async fn fetch_block_feed(
+            client: &reqwest::Client,
+            url: String,
+            total_memory_mib: f64,
+        ) -> Result<(BloomFilter, usize), String> {
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
             let mut filter = BloomFilter::for_threat_budget(total_memory_mib);
             let mut count = 0;
             crate::http_client::for_each_feed_line(response, 64 * 1024 * 1024, |line| {
@@ -1467,7 +1559,8 @@ impl AppState {
                     filter.insert(domain);
                     count += 1;
                 }
-            }).await?;
+            })
+            .await?;
             Ok((filter, count))
         }
 
@@ -1525,7 +1618,10 @@ impl AppState {
                 };
                 let clean = d.trim_end_matches('.').to_string();
                 if valid_feed_name(&clean) {
-                    if block_filter.as_ref().is_some_and(|filter| filter.contains(&clean)) {
+                    if block_filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.contains(&clean))
+                    {
                         crossmatched_overlap += 1;
                     }
                     if is_wild {
@@ -1539,32 +1635,56 @@ impl AppState {
             }
         }
 
-        let block_complete = feed_is_complete(block_count, expected_block, self.threat_bloom.read().count());
+        let block_complete = feed_is_complete(
+            block_count,
+            expected_block,
+            self.threat_bloom.read().count(),
+        );
         let block_safe = block_filter.as_ref().is_some_and(|filter| {
             let fill = filter.fill_ratio();
             if fill > 0.5 {
-                tracing::warn!(fill, "Rejecting an overfilled threat filter and retaining the previous rules");
+                tracing::warn!(
+                    fill,
+                    "Rejecting an overfilled threat filter and retaining the previous rules"
+                );
                 return false;
             }
             true
         });
         let block_ok = block_complete && block_safe;
         if block_count > 0 && !block_complete {
-            tracing::warn!(block_count, expected_block, "Incomplete threat blocklist retained previous rules");
+            tracing::warn!(
+                block_count,
+                expected_block,
+                "Incomplete threat blocklist retained previous rules"
+            );
         }
-        let white_ok = feed_is_complete(white_count, expected_white, self.feed_whitelist.read().bloom.count());
+        let white_ok = feed_is_complete(
+            white_count,
+            expected_white,
+            self.feed_whitelist.read().bloom.count(),
+        );
         if white_count > 0 && !white_ok {
-            tracing::warn!(white_count, expected_white, "Incomplete whitelist retained previous rules");
+            tracing::warn!(
+                white_count,
+                expected_white,
+                "Incomplete whitelist retained previous rules"
+            );
         }
         if !block_ok && !white_ok {
-            return Err("Threat feeds failed to load or were incomplete. Previous rules retained.".into());
+            return Err(
+                "Threat feeds failed to load or were incomplete. Previous rules retained.".into(),
+            );
         }
 
         // Atomically swap in new Bloom filters and hash sets only for successfully downloaded feeds
         if block_ok && let Some(filter) = block_filter {
             if filter.fill_ratio() > 0.4 {
-                tracing::warn!(fill = filter.fill_ratio(), estimated_fp = filter.false_positive_rate(),
-                    "Threat Bloom is nearing saturation for the configured memory budget");
+                tracing::warn!(
+                    fill = filter.fill_ratio(),
+                    estimated_fp = filter.false_positive_rate(),
+                    "Threat Bloom is nearing saturation for the configured memory budget"
+                );
             }
             let previous = std::mem::replace(&mut *self.threat_bloom.write(), filter);
             drop(previous);
@@ -1605,7 +1725,10 @@ impl AppState {
             block_count, exp_b, white_count, exp_w, is_crossmatched, crossmatched_overlap
         );
 
-        Ok((if block_ok { block_count } else { 0 }, if white_ok { white_count } else { 0 }))
+        Ok((
+            if block_ok { block_count } else { 0 },
+            if white_ok { white_count } else { 0 },
+        ))
     }
 
     /// Spawns a background retry queue loop for threat feed ingestion with exponential backoff.
@@ -1678,7 +1801,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_record_heatmap() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
         state.record_heatmap("example.com.");
         let guard = state.heatmap.read();
@@ -1691,12 +1814,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_record_detected_block() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
         // External threat feeds and instant shield blocks are recorded with FEED tag
         state.record_detected_block("malware-test.ru", "threat_feed_abir");
         {
-            let guard = state.custom_blocklist.read();
+            let guard = state.observed_blocks.read();
             assert!(guard.contains_key("malware-test.ru"));
             let entry = guard.get("malware-test.ru").unwrap();
             assert_eq!(entry.tag, "FEED");
@@ -1707,7 +1830,7 @@ mod tests {
         // Instant shield block recorded with FEED tag
         state.record_detected_block("instant-blocked.com", "instant_shield_block");
         {
-            let guard = state.custom_blocklist.read();
+            let guard = state.observed_blocks.read();
             assert!(guard.contains_key("instant-blocked.com"));
             let entry = guard.get("instant-blocked.com").unwrap();
             assert_eq!(entry.tag, "FEED");
@@ -1718,7 +1841,7 @@ mod tests {
         // True autonomous AI heuristics ARE recorded as auto blocks
         state.record_detected_block("dga-xyz123.com", "dga_threat");
         {
-            let guard = state.custom_blocklist.read();
+            let guard = state.observed_blocks.read();
             let entry_ai = guard.get("dga-xyz123.com").unwrap();
             assert_eq!(entry_ai.tag, "AI");
             assert_eq!(entry_ai.source, "ai");
@@ -1728,7 +1851,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_whitelist_wildcards_and_detection() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
         state
             .feed_whitelist
@@ -1750,35 +1873,69 @@ mod tests {
 
     #[tokio::test]
     async fn whitelist_hits_are_bounded_and_report_only_overridden_rules() {
-        let mut config = Config::from_env();
+        let mut config = Config::for_test();
         config.db_path = ":memory:".to_string();
         let state = AppState::new(config);
-        state.feed_whitelist.write().wildcards.insert("allowed.test".into());
+        state
+            .feed_whitelist
+            .write()
+            .wildcards
+            .insert("allowed.test".into());
         let add_block = |domain: &str| {
-            state.custom_blocklist.write().insert(domain.into(), BlockEntry {
-                domain: domain.into(),
-                reason: "custom_block".into(),
-                source: "manual".into(),
-                tag: "CUSTOM".into(),
-                auto: false,
-                created_at: 0,
-            });
+            state.custom_blocklist.write().insert(
+                domain.into(),
+                BlockEntry {
+                    domain: domain.into(),
+                    reason: "custom_block".into(),
+                    source: "manual".into(),
+                    tag: "CUSTOM".into(),
+                    auto: false,
+                    created_at: 0,
+                },
+            );
         };
 
         state.threat_bloom.write().insert("allowed.test");
         assert!(!state.check_domain("allowed.test").0);
-        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, None);
+        assert_eq!(
+            state
+                .recent_whitelist_hits
+                .read()
+                .back()
+                .unwrap()
+                .overridden_block,
+            None
+        );
 
         add_block("blocked.allowed.test");
         assert!(state.check_domain("blocked.allowed.test").0);
         assert_eq!(state.recent_whitelist_hits.read().len(), 1);
-        state.custom_whitelist.write().insert("blocked.allowed.test".into());
+        state
+            .custom_whitelist
+            .write()
+            .insert("blocked.allowed.test".into());
         assert!(!state.check_domain("blocked.allowed.test").0);
-        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, Some("Exact block"));
+        assert_eq!(
+            state
+                .recent_whitelist_hits
+                .read()
+                .back()
+                .unwrap()
+                .overridden_block,
+            Some("Exact block")
+        );
 
         add_block("*.allowed.test");
         assert!(!state.check_domain("other.allowed.test").0);
-        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, Some("Wildcard block"));
+        assert_eq!(
+            state
+                .recent_whitelist_hits
+                .read()
+                .back()
+                .unwrap()
+                .overridden_block,
+            Some("Wildcard block")
+        );
         assert!(!state.check_domain("other.allowed.test").0);
         assert_eq!(state.recent_whitelist_hits.read().len(), 3);
 
@@ -1793,7 +1950,7 @@ mod tests {
 
     #[tokio::test]
     async fn bloom_hits_do_not_become_permanent_policy_rules() {
-        let state = AppState::new(Config::from_env());
+        let state = AppState::new(Config::for_test());
         let domain = "feed-only.example.org";
         state.threat_bloom.write().insert(domain);
         assert!(state.check_domain(domain).0);
@@ -1843,7 +2000,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_threat_feed_subdomain_blocking() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // Insert exact domain into threat_bloom (covers apex + subdomains)
@@ -1882,7 +2039,11 @@ mod tests {
         assert!(state.check_domain("admin.000webhost.com").0);
 
         // Exact feed entries retain the feed's existing descendant semantics.
-        state.feed_whitelist.write().exact.insert("internal-service.net".to_owned());
+        state
+            .feed_whitelist
+            .write()
+            .exact
+            .insert("internal-service.net".to_owned());
         assert!(!state.check_domain("internal-service.net").0);
         assert!(!state.check_domain("api.internal-service.net").0);
     }
@@ -1955,7 +2116,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_wildcard_and_whitelist_prioritization() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // Add *.tiktok.com to custom blocklist
@@ -2051,7 +2212,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdn_total_parsing_and_crossmatching() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // Test parsing CDN number formats (e.g. with underscores and newlines)
@@ -2103,7 +2264,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_exact_block_punches_hole_through_wildcard_whitelist() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // 1. Add *.apple.com to custom whitelist
@@ -2182,7 +2343,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_threat_feeds_crossmatched_flag_logic() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // Pre-populate with existing rules
@@ -2222,7 +2383,7 @@ mod tests {
         // Comprehensive end-to-end production audit verifying every critical subsystem:
 
         // 1. Config & Environment Validation
-        let mut config = Config::from_env();
+        let mut config = Config::for_test();
         let temp_wal = format!(
             "{}/amardns_test_uptimate_{}.wal",
             std::env::temp_dir().display(),
@@ -2262,7 +2423,10 @@ mod tests {
 
         // 4. PulseDB WAL Storage Engine
         state.wal.append_block("malicious-actor.xyz").unwrap();
-        state.wal.append_whitelist("legitimate-service.org").unwrap();
+        state
+            .wal
+            .append_whitelist("legitimate-service.org")
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(state.wal.total_records() >= 2);
         assert_eq!(state.wal.dropped_entries.load(Ordering::Relaxed), 0);
@@ -2276,9 +2440,19 @@ mod tests {
         assert!(!state.threat_bloom.read().contains("safe-site.com"));
 
         state.feed_whitelist.write().bloom.insert("trusted-cdn.com");
-        assert!(state.feed_whitelist.read().bloom.contains("trusted-cdn.com"));
+        assert!(
+            state
+                .feed_whitelist
+                .read()
+                .bloom
+                .contains("trusted-cdn.com")
+        );
         assert!(!state.is_exempt("trusted-cdn.com"));
-        state.feed_whitelist.write().exact.insert("trusted-cdn.com".into());
+        state
+            .feed_whitelist
+            .write()
+            .exact
+            .insert("trusted-cdn.com".into());
         assert!(state.is_exempt("trusted-cdn.com"));
 
         // 6. AeroCache (W-TinyLFU Wire Cache Engine)
@@ -2438,7 +2612,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bypasslist_and_instant_shield() {
-        let config = Config::from_env();
+        let config = Config::for_test();
         let state = AppState::new(config);
 
         // 1. Instant Blocker toggle disabled by default
@@ -2452,7 +2626,10 @@ mod tests {
             "||ad.*.net^".to_string(),
             "*.sub-only.org".to_string(),
         ];
-        let (src_cnt, rules_cnt) = state.compile_instant_blocklist(custom_rules, false).await.unwrap();
+        let (src_cnt, rules_cnt) = state
+            .compile_instant_blocklist(custom_rules, false)
+            .await
+            .unwrap();
         assert_eq!(src_cnt, 4);
         assert_eq!(rules_cnt, 4);
 
@@ -2471,23 +2648,38 @@ mod tests {
         assert!(!state.is_domain_blocked("google.com"));
 
         // 4. Test separate InstantBlockCache
-        assert!(state.instant_cache.get_blocked_response("tracker.com", 1, 0x1234).is_none());
+        assert!(
+            state
+                .instant_cache
+                .get_blocked_response("tracker.com", 1, 0x1234)
+                .is_none()
+        );
         let mock_wire = vec![0x12, 0x34, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00];
-        state.instant_cache.insert_blocked_response("tracker.com", 1, mock_wire.clone());
-        let cached = state.instant_cache.get_blocked_response("tracker.com", 1, 0xABCD);
+        state
+            .instant_cache
+            .insert_blocked_response("tracker.com", 1, mock_wire.clone());
+        let cached = state
+            .instant_cache
+            .get_blocked_response("tracker.com", 1, 0xABCD);
         assert!(cached.is_some());
         let unwrapped = cached.unwrap();
         assert_eq!(unwrapped[0..2], [0xAB, 0xCD]); // Transaction ID rewritten!
 
         // 5. Bypasslist bypasses all blocking (even Instant Blocker)
-        state.custom_bypasslist.write().insert("tracker.com".to_string());
+        state
+            .custom_bypasslist
+            .write()
+            .insert("tracker.com".to_string());
         assert!(state.is_bypassed("tracker.com"));
         assert!(state.is_bypassed("sub.tracker.com"));
         assert!(!state.is_domain_blocked("tracker.com"));
         assert!(!state.is_domain_blocked("sub.tracker.com"));
 
         // 6. Bypasslist with asterisk wildcard
-        state.custom_bypasslist.write().insert("*.custom-bypass.net".to_string());
+        state
+            .custom_bypasslist
+            .write()
+            .insert("*.custom-bypass.net".to_string());
         assert!(state.is_bypassed("custom-bypass.net"));
         assert!(state.is_bypassed("portal.custom-bypass.net"));
         assert!(state.is_exempt("portal.custom-bypass.net"));
@@ -2497,6 +2689,11 @@ mod tests {
         state.instant_cache.invalidate_all();
         assert!(!state.is_domain_blocked("badhost.org"));
         assert!(!state.is_domain_blocked("ad.network.net"));
-        assert!(state.instant_cache.get_blocked_response("tracker.com", 1, 0x1234).is_none());
+        assert!(
+            state
+                .instant_cache
+                .get_blocked_response("tracker.com", 1, 0x1234)
+                .is_none()
+        );
     }
 }

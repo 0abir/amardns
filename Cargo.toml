@@ -13,20 +13,25 @@ path = "src/lib.rs"
 name = "amardns"
 path = "src/main.rs"
 
+[features]
+hybrid-tls = ["tokio-rustls/aws_lc_rs"]
+
 [dependencies]
 # Async runtime & networking
-tokio = { version = "1.39", features = ["full"] }
+tokio = { version = "1.39", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "query"] }
 hyper = { version = "1.4", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 tower-service = "0.3"
 bytes = "1.6"
 http = "1.0"
+ipnet = "2"
+base64 = "0.23"
 
 # QUIC & HTTP/3 for DoQ (RFC 9250) and DoH3 (RFC 9114)
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 
 # DNS Protocol wire handling: custom zero-GC RFC 1035 parser (src/dns/parser.rs)
 
@@ -41,9 +46,10 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 
 # Cryptography & Security
 ring = "0.17"
+x509-parser = "0.18.1"
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-rustls-pki-types = "1.14"
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 # Compression (Response Compression Cache — Feature 11)
 zstd = { version = "0.14", default-features = false }
@@ -54,11 +60,8 @@ async-stream = "0.3"
 # Utilities & Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-socket2 = { version = "0.6.5", features = ["all"] }
+socket2 = "0.6.5"
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
-
-[dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [lints.clippy]
 collapsible_if = "allow"

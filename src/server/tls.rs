@@ -35,6 +35,7 @@ pub fn load_tls_config(
         .map_err(|e| format!("Failed to parse TLS private key from '{}': {}", key_path, e))?;
 
     // 3. Build rustls ServerConfig
+    crate::http_client::install_tls_provider();
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -101,8 +102,9 @@ impl DynamicCertResolver {
         let signing_key = tokio_rustls::rustls::crypto::ring::sign::any_supported_type(&key)
             .map_err(|e| format!("Signing key error: {}", e))?;
 
-        let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
-        Ok(Self::new(certified_key))
+        let certified_key = CertifiedKey::new(certs, signing_key);
+        certified_key.keys_match()?;
+        Ok(Self::new(Arc::new(certified_key)))
     }
 
     pub fn from_self_signed(
@@ -151,10 +153,12 @@ impl ResolvesServerCert for DynamicCertResolver {
 pub fn create_dynamic_dot_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let config = rustls::ServerConfig::builder()
+    crate::http_client::install_tls_provider();
+    let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
 
+    config.alpn_protocols = vec![b"dot".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -163,6 +167,7 @@ pub fn create_dynamic_dot_server_config(
 pub fn create_dynamic_doh_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    crate::http_client::install_tls_provider();
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -174,6 +179,7 @@ pub fn create_dynamic_doh_server_config(
 pub fn create_dynamic_doq_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    crate::http_client::install_tls_provider();
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -185,6 +191,7 @@ pub fn create_dynamic_doq_server_config(
 pub fn create_dynamic_doh3_server_config(
     resolver: Arc<DynamicCertResolver>,
 ) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    crate::http_client::install_tls_provider();
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -192,7 +199,7 @@ pub fn create_dynamic_doh3_server_config(
     Ok(Arc::new(config))
 }
 
-/// Serves Axum Router over native TLS using tokio-rustls and hyper-util with graceful shutdown and PROXY v2 support.
+/// Serve a supplied Axum router over native TLS until the shutdown future completes.
 pub async fn serve_axum_tls<F>(
     listener: TcpListener,
     app: axum::Router,
@@ -202,81 +209,161 @@ pub async fn serve_axum_tls<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let acceptor = TlsAcceptor::from(tls_config);
-    let auto_builder = Builder::new(TokioExecutor::new());
-    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(1024));
-    tokio::pin!(shutdown);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let serve = serve_http(
+        listener,
+        app,
+        Some(tls_config),
+        crate::config::Config::from_env(),
+        rx,
+    );
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => result?,
+        _ = shutdown => { tx.send_replace(true); serve.await?; }
+    }
+    Ok(())
+}
 
+/// Serve both edge-terminated HTTP and native HTTPS with the same admission and timeout bounds.
+pub async fn serve_http(
+    listener: TcpListener,
+    app: axum::Router,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+    config: crate::config::Config,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let acceptor = tls_config.map(TlsAcceptor::from);
+    let permits = Arc::new(tokio::sync::Semaphore::new(config.connection_limit()));
+    let requests = Arc::new(tokio::sync::Semaphore::new(config.connection_limit() * 2));
+    let uploads = Arc::new(tokio::sync::Semaphore::new(
+        (config.total_mem_cap as usize / 32).clamp(1, 16),
+    ));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accept_res = listener.accept() => {
-                let (mut tcp_stream, remote_addr) = match accept_res {
-                    Ok(conn) => conn,
-                    Err(err) => {
-                        tracing::warn!("[tls] TCP accept error: {}", err);
-                        continue;
-                    }
+            _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            result = listener.accept() => {
+                let (mut tcp, peer) = match result {
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    result => result?,
                 };
-
-                let permit = match conn_limiter.clone().try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        tracing::warn!("[tls] Max concurrent TLS connections (1024) reached; shedding connection from {}", remote_addr);
-                        drop(tcp_stream);
-                        continue;
-                    }
-                };
-
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                 let acceptor = acceptor.clone();
-                let auto_builder = auto_builder.clone();
+                let requests = requests.clone();
+                let uploads = uploads.clone();
                 let app = app.clone();
-
-                tokio::spawn(async move {
+                let trusted = config.is_trusted_proxy(peer.ip());
+                let stop = shutdown.clone();
+                connections.spawn(async move {
                     let _permit = permit;
-                    let _ = tcp_stream.set_nodelay(true);
-                    // Extract real client IP if PROXY protocol v2 header is present (Fly Anycast proxy)
-                    let (real_client_addr, pre_read) = crate::server::dot::parse_proxy_v2_header(&mut tcp_stream, remote_addr).await;
-                    let stream = crate::server::dot::PrefixedStream::new(pre_read, tcp_stream);
-
-                    let tls_stream = match tokio::time::timeout(std::time::Duration::from_secs(8), acceptor.accept(stream)).await {
-                        Ok(Ok(s)) => s,
-                        Err(_) => {
-                            tracing::debug!("[tls] Handshake timed out from {}", real_client_addr);
-                            return;
-                        }
-                        Ok(Err(e)) => {
-                            let err_str = e.to_string().to_lowercase();
-                            if !err_str.contains("eof") && !err_str.contains("unexpected eof") && !err_str.contains("connection reset") {
-                                tracing::debug!("[tls] Handshake error from {}: {}", real_client_addr, e);
+                    let _ = tcp.set_nodelay(true);
+                    let (peer, prefix) = crate::server::dot::parse_proxy_from_peer(&mut tcp, peer, trusted).await;
+                    let stream = crate::server::dot::PrefixedStream::new(prefix, tcp);
+                    match acceptor {
+                        Some(acceptor) => {
+                            if let Ok(Ok(tls)) = tokio::time::timeout(std::time::Duration::from_secs(8), acceptor.accept(stream)).await {
+                                serve_http_connection(tls, peer, app, requests, uploads, stop).await;
                             }
-                            return;
                         }
-                    };
-
-                    let io = TokioIo::new(tls_stream);
-                    let service = hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-                        let mut app_clone = app.clone();
-                        req.extensions_mut().insert(ConnectInfo(real_client_addr));
-                        let req = req.map(axum::body::Body::new);
-                        app_clone.call(req)
-                    });
-
-                    if let Err(err) = auto_builder.serve_connection_with_upgrades(io, service).await {
-                        let err_str = err.to_string().to_lowercase();
-                        if !err_str.contains("eof") && !err_str.contains("unexpected eof") && !err_str.contains("connection reset") && !err_str.contains("broken pipe") {
-                            tracing::debug!("[tls] Connection error from {}: {}", real_client_addr, err);
-                        }
+                        None => serve_http_connection(stream, peer, app, requests, uploads, stop).await,
                     }
                 });
             }
-            _ = &mut shutdown => {
-                tracing::info!("[tls] Graceful shutdown signal received");
-                break;
-            }
         }
     }
-
+    while connections.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn serve_http_connection<S>(
+    stream: S,
+    peer: std::net::SocketAddr,
+    app: axum::Router,
+    requests: Arc<tokio::sync::Semaphore>,
+    uploads: Arc<tokio::sync::Semaphore>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(std::time::Duration::from_secs(10))
+        .max_buf_size(32768);
+    builder
+        .http2()
+        .max_concurrent_streams(32)
+        .max_send_buf_size(65536)
+        .max_header_list_size(32768);
+    let service =
+        hyper::service::service_fn(move |mut req: http::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let mut app = app.clone();
+            let permit = requests.clone().try_acquire_owned();
+            let uploads = uploads.clone();
+            async move {
+                use axum::response::IntoResponse;
+                use hyper::body::Body as _;
+                let Ok(_permit) = permit else {
+                    return Ok(http::StatusCode::SERVICE_UNAVAILABLE.into_response());
+                };
+                let (parts, body) = req.into_parts();
+                let dns = matches!(parts.uri.path(), "/dns-query" | "/" | "/resolve");
+                // Reserve a bounded slot before buffering larger administrative bodies.
+                let _upload = if !body.is_end_stream() && !dns {
+                    match uploads.try_acquire_owned() {
+                        Ok(slot) => Some(slot),
+                        Err(_) => return Ok(http::StatusCode::SERVICE_UNAVAILABLE.into_response()),
+                    }
+                } else {
+                    None
+                };
+                // The AI import handler authenticates before reading, reserves a single
+                // import slot, and applies its own larger byte limit and read deadline.
+                if parts.uri.path() == "/api/ai/import"
+                    || parts.uri.path().starts_with("/api/ai/import/")
+                {
+                    return app
+                        .call(http::Request::from_parts(
+                            parts,
+                            axum::body::Body::new(body),
+                        ))
+                        .await;
+                }
+                let limit = if dns {
+                    u16::MAX as usize
+                } else {
+                    2 * 1024 * 1024
+                };
+                let read = axum::body::to_bytes(axum::body::Body::new(body), limit);
+                let bytes = match tokio::time::timeout(std::time::Duration::from_secs(15), read)
+                    .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => return Ok(http::StatusCode::PAYLOAD_TOO_LARGE.into_response()),
+                    Err(_) => return Ok(http::StatusCode::REQUEST_TIMEOUT.into_response()),
+                };
+                app.call(http::Request::from_parts(
+                    parts,
+                    axum::body::Body::from(bytes),
+                ))
+                .await
+            }
+        });
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = async { let _ = stop.wait_for(|shutdown| *shutdown).await; } => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+        result = &mut connection => {
+            if let Err(error) = result { tracing::debug!(%error, %peer, "HTTP connection closed"); }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +391,7 @@ mod tests {
         let cfg = create_dynamic_dot_server_config(resolver);
         assert!(cfg.is_ok());
         let cfg = cfg.unwrap();
-        assert!(cfg.alpn_protocols.is_empty());
+        assert_eq!(cfg.alpn_protocols, vec![b"dot".to_vec()]);
     }
 
     #[test]

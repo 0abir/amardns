@@ -168,18 +168,26 @@ impl TrustAnchorStore {
     /// Returns a copy of all currently active trust anchors
     #[allow(dead_code)]
     pub fn get_anchors(&self) -> Vec<DynamicTrustAnchor> {
-        self.anchors.read().clone()
+        let now = i128::from(jiff::Timestamp::now().as_second());
+        self.anchors
+            .read()
+            .iter()
+            .filter(|a| {
+                active_anchor_period(a.valid_from.as_deref(), a.valid_until.as_deref(), now)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Checks if a given DNSKEY matches any currently active IANA Root Trust Anchor
     pub fn verify_root_anchor(&self, dnskey: &DnskeyRecord) -> Option<DynamicTrustAnchor> {
         let key_tag = dnskey.calculate_key_tag();
-        let anchors = self.anchors.read();
-        for anchor in anchors.iter() {
+        let anchors = self.get_anchors();
+        for anchor in anchors {
             if anchor.key_tag == key_tag && anchor.algorithm == dnskey.algorithm {
                 if let Some(digest) = calculate_ds_digest(".", dnskey, anchor.digest_type) {
                     if digest == anchor.digest {
-                        return Some(anchor.clone());
+                        return Some(anchor);
                     }
                 }
             }
@@ -201,7 +209,7 @@ impl TrustAnchorStore {
 
     /// Synchronizes IANA Root Trust Anchors from https://data.iana.org/root-anchors/root-anchors.xml
     /// with cryptographic S/MIME signature verification (RFC 7958) against pinned ICANN Root CA keys,
-    /// and caches the verified XML file to disk for offline resilience.
+    /// and caches both the XML and its detached signature for offline verification.
     pub async fn sync_from_iana(
         &self,
         http: &reqwest::Client,
@@ -216,33 +224,30 @@ impl TrustAnchorStore {
                 .send(),
         );
 
-        let xml_resp = xml_resp?;
-        if !xml_resp.status().is_success() {
-            return Err(format!(
-                "Failed to fetch IANA root anchors XML: HTTP {}",
-                xml_resp.status()
-            )
-            .into());
-        }
-        let xml_bytes = xml_resp.bytes().await?;
-
-        // Keep the existing trust anchors unless both downloads verify together.
-        let p7s = p7s_resp?.error_for_status()?.bytes().await?;
-        crate::dns::pkcs7::verify_iana_root_anchors_smime(&xml_bytes, &p7s)
-            .map_err(|error| format!("IANA trust-anchor signature verification failed: {error}"))?;
-
-        let xml = String::from_utf8(xml_bytes.to_vec())?;
-        let count = self.parse_and_update(&xml, None);
-        if count == 0 {
-            return Err("No active trust anchors found in IANA XML".into());
-        }
-
-        // Cache XML to disk if specified
+        let xml = crate::http_client::bounded_bytes(xml_resp?, 64 * 1024)
+            .await
+            .ok_or("IANA root-anchor XML unavailable or exceeds limit")?;
+        let p7s = crate::http_client::bounded_bytes(p7s_resp?, 64 * 1024)
+            .await
+            .ok_or("IANA root-anchor signature unavailable or exceeds limit")?;
+        let count = self.import_signed(&xml, &p7s)?;
         if let Some(path) = cache_path {
-            if let Some(parent) = std::path::Path::new(path).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            let mut capsule = (xml.len() as u32).to_be_bytes().to_vec();
+            capsule.extend_from_slice(&xml);
+            capsule.extend_from_slice(&p7s);
+            let temporary = format!("{path}.tmp");
+            let persist = async {
+                if let Some(parent) = std::path::Path::new(path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&temporary, capsule).await?;
+                tokio::fs::rename(&temporary, path).await
+            };
+            if let Err(error) = persist.await {
+                tracing::warn!("[dnssec] Could not persist signed IANA root anchors: {error}");
             }
-            let _ = std::fs::write(path, &xml);
         }
 
         let tags: Vec<u16> = self.anchors.read().iter().map(|a| a.key_tag).collect();
@@ -256,26 +261,47 @@ impl TrustAnchorStore {
         Ok(count)
     }
 
-    /// Loads trust anchors from a cached XML file on disk
-    #[allow(dead_code)]
-    pub fn load_from_cache(&self, cache_path: &str) -> bool {
-        if let Ok(xml) = std::fs::read_to_string(cache_path) {
-            let count = self.parse_and_update(&xml, None);
-            if count > 0 {
-                tracing::info!(
-                    "[dnssec] Loaded {} active IANA Root Trust Anchors from cached '{}'",
-                    count,
-                    cache_path
-                );
-                return true;
-            }
+    fn import_signed(&self, xml: &[u8], p7s: &[u8]) -> Result<usize, String> {
+        crate::dns::pkcs7::verify_iana_root_anchors_smime(xml, p7s)?;
+        let count =
+            self.parse_and_update(std::str::from_utf8(xml).map_err(|e| e.to_string())?, None);
+        if count == 0 {
+            return Err("No active trust anchors found".into());
         }
-        false
+        Ok(count)
+    }
+
+    pub fn load_from_cache(&self, cache_path: &str) -> bool {
+        use std::io::Read;
+        const MAX: usize = 64 * 1024;
+        let Ok(file) = std::fs::File::open(cache_path) else {
+            return false;
+        };
+        let mut capsule = Vec::new();
+        if file
+            .take((2 * MAX + 5) as u64)
+            .read_to_end(&mut capsule)
+            .is_err()
+            || capsule.len() > 2 * MAX + 4
+        {
+            return false;
+        }
+        let Some((size, payload)) = capsule.split_at_checked(4) else {
+            return false;
+        };
+        let length = u32::from_be_bytes(size.try_into().expect("length prefix")) as usize;
+        if length > MAX {
+            return false;
+        }
+        let Some((xml, p7s)) = payload.split_at_checked(length) else {
+            return false;
+        };
+        p7s.len() <= MAX && self.import_signed(xml, p7s).is_ok()
     }
 
     /// Returns the number of active trust anchors currently loaded in memory
     pub fn count(&self) -> usize {
-        self.anchors.read().len()
+        self.get_anchors().len()
     }
 }
 
@@ -413,6 +439,8 @@ pub struct DnssecValidationDetails {
     pub algorithm: Option<String>,
     pub key_tag: Option<u16>,
     pub signer: Option<String>,
+    #[serde(skip)]
+    pub(crate) signature_ttl: Option<u32>,
     pub rrsig_count: usize,
     pub dnskey_count: usize,
     pub ds_count: usize,
@@ -429,6 +457,7 @@ impl DnssecValidationDetails {
             algorithm: None,
             key_tag: None,
             signer: None,
+            signature_ttl: None,
             rrsig_count: 0,
             dnskey_count: 0,
             ds_count: 0,
@@ -455,6 +484,7 @@ impl DnssecValidationDetails {
             algorithm: Some(alg.to_string()),
             key_tag: Some(key_tag),
             signer: Some(signer.to_string()),
+            signature_ttl: None,
             rrsig_count: rrsigs,
             dnskey_count: dnskeys,
             ds_count,
@@ -471,6 +501,7 @@ impl DnssecValidationDetails {
             algorithm: alg.map(|a| a.to_string()),
             key_tag,
             signer: None,
+            signature_ttl: None,
             rrsig_count: 0,
             dnskey_count: 0,
             ds_count: 0,
@@ -493,6 +524,7 @@ impl DnssecValidationDetails {
             algorithm: Some(format!("{} Proof (Authenticated)", proof_type)),
             key_tag: None,
             signer: signer.map(|s| s.to_string()),
+            signature_ttl: None,
             rrsig_count: rrsigs,
             dnskey_count: 0,
             ds_count: 0,
@@ -686,6 +718,7 @@ pub fn canonical_wire_name(domain: &str) -> Vec<u8> {
 
 /// A single resource record extracted from a DNS wire response for RRset canonicalization.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 struct RawResourceRecord {
     /// Owner name in canonical lowercased wire format
     owner_wire: Vec<u8>,
@@ -700,6 +733,7 @@ struct RawResourceRecord {
 /// Extracts all resource records of `covered_type` whose owner name (case-insensitively)
 /// matches `signer_name` from the answer, authority, and additional sections of a DNS wire packet.
 /// Returns them as raw RR structs for canonical ordering (RFC 4034 §6.3).
+#[cfg(test)]
 fn extract_covered_rrset(
     wire: &[u8],
     covered_type: u16,
@@ -788,6 +822,7 @@ fn extract_covered_rrset(
 ///        canonical(owner_name) || TYPE(2) || CLASS(2) || original_TTL(4) || RDLENGTH(2) || RDATA
 ///
 /// This is the data that was actually signed by the zone's private key.
+#[cfg(test)]
 fn build_rrsig_signed_data(rrsig: &RrsigRecord, rrset: &[RawResourceRecord]) -> Vec<u8> {
     // RRSIG RDATA header: type_covered(2) + algorithm(1) + labels(1) + original_ttl(4)
     //                    + sig_expiration(4) + sig_inception(4) + key_tag(2) = 18 bytes
@@ -824,6 +859,9 @@ fn build_rrsig_signed_data(rrsig: &RrsigRecord, rrset: &[RawResourceRecord]) -> 
 /// Hex decoding helper
 pub fn hex_decode(hex_str: &str) -> Result<Vec<u8>, &'static str> {
     let clean = hex_str.trim();
+    if !clean.is_ascii() {
+        return Err("Invalid hex character");
+    }
     if !clean.len().is_multiple_of(2) {
         return Err("Odd length hex string");
     }
@@ -836,91 +874,103 @@ pub fn hex_decode(hex_str: &str) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn extract_xml_tag<'a>(content: &'a str, tag: &str) -> Option<&'a str> {
-    let open_tag = format!("<{}>", tag);
-    let close_tag = format!("</{}>", tag);
-    let start = content.find(&open_tag)? + open_tag.len();
-    let rem = &content[start..];
-    let end = rem.find(&close_tag)?;
-    Some(rem[..end].trim())
+fn active_anchor_period(from: Option<&str>, until: Option<&str>, now: i128) -> bool {
+    from.and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .is_some_and(|stamp| i128::from(stamp.as_second()) <= now)
+        && until.is_none_or(|s| {
+            s.parse::<jiff::Timestamp>()
+                .is_ok_and(|stamp| now < i128::from(stamp.as_second()))
+        })
 }
 
-/// Parses IANA root-anchors.xml (RFC 7958) into active DynamicTrustAnchor records.
-/// Excludes any KeyDigest entries where `validUntil` is in the past.
+/// Parse the root-zone document described in RFC 9718. Published future and retired
+/// anchors may coexist in the same signed file.
 pub fn parse_iana_root_anchors_xml(xml: &str, now_epoch: Option<u64>) -> Vec<DynamicTrustAnchor> {
-    let mut anchors = Vec::new();
-    let now = now_epoch.unwrap_or_else(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    });
-
-    for block in xml.split("<KeyDigest").skip(1) {
-        let block_content = match block.split("</KeyDigest>").next() {
-            Some(c) => c,
-            None => continue,
-        };
-
-        // Extract validUntil attribute if present
-        let mut is_expired = false;
-        let mut valid_until_str = None;
-        if let Some(until_idx) = block_content.find("validUntil=\"") {
-            let rem = &block_content[until_idx + 12..];
-            if let Some(end_quote) = rem.find('"') {
-                let u_str = &rem[..end_quote];
-                valid_until_str = Some(u_str.to_string());
-                if let Ok(dt) = u_str.parse::<jiff::Timestamp>() {
-                    if (now as i64) > dt.as_second() {
-                        is_expired = true;
-                    }
-                }
-            }
-        }
-        if is_expired {
-            continue;
-        }
-
-        let mut valid_from_str = None;
-        if let Some(from_idx) = block_content.find("validFrom=\"") {
-            let rem = &block_content[from_idx + 11..];
-            if let Some(end_quote) = rem.find('"') {
-                valid_from_str = Some(rem[..end_quote].to_string());
-            }
-        }
-
-        let key_tag = extract_xml_tag(block_content, "KeyTag").and_then(|s| s.parse::<u16>().ok());
-        let algorithm = extract_xml_tag(block_content, "Algorithm")
-            .and_then(|s| s.parse::<u8>().ok())
-            .map(DnssecAlgorithm::from);
-        let digest_type =
-            extract_xml_tag(block_content, "DigestType").and_then(|s| s.parse::<u8>().ok());
-        let digest_hex = extract_xml_tag(block_content, "Digest");
-
-        if let (Some(tag), Some(alg), Some(dtype), Some(dhex)) =
-            (key_tag, algorithm, digest_type, digest_hex)
-        {
-            let clean_hex = dhex.trim().to_ascii_uppercase();
-            if let Ok(digest_bytes) = hex_decode(&clean_hex) {
-                let flags = extract_xml_tag(block_content, "Flags")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(257);
-
-                anchors.push(DynamicTrustAnchor {
-                    key_tag: tag,
-                    algorithm: alg,
-                    digest_type: dtype,
-                    digest: digest_bytes,
-                    digest_hex: clean_hex,
-                    valid_from: valid_from_str,
-                    valid_until: valid_until_str,
-                    public_key: None,
-                    flags,
-                });
-            }
-        }
+    if xml.len() > 64 * 1024 {
+        return Vec::new();
     }
-    anchors
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 2048,
+        ..Default::default()
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(xml, options) else {
+        return Vec::new();
+    };
+    let root = doc.root_element();
+    if !root.has_tag_name("TrustAnchor")
+        || root.children().filter(|n| n.has_tag_name("Zone")).count() != 1
+        || !root
+            .children()
+            .any(|n| n.has_tag_name("Zone") && n.text().is_some_and(|zone| zone.trim() == "."))
+    {
+        return Vec::new();
+    }
+    let now = now_epoch
+        .map(i128::from)
+        .unwrap_or_else(|| i128::from(jiff::Timestamp::now().as_second()));
+    root.children()
+        .filter(|n| n.has_tag_name("KeyDigest"))
+        .filter_map(|node| {
+            let from = node.attribute("validFrom");
+            let until = node.attribute("validUntil");
+            if !active_anchor_period(from, until, now) {
+                return None;
+            }
+            let text = |tag| {
+                let mut items = node.children().filter(|n| n.has_tag_name(tag));
+                let item = items.next()?;
+                if items.next().is_some() || item.children().any(|child| child.is_element()) {
+                    return None;
+                }
+                item.text().map(str::trim)
+            };
+            let key_tag = text("KeyTag")?.parse::<u16>().ok()?;
+            let raw_algorithm = text("Algorithm")?.parse::<u8>().ok()?;
+            let algorithm = DnssecAlgorithm::from(raw_algorithm);
+            let digest_type = text("DigestType")?.parse::<u8>().ok()?;
+            let digest_hex = text("Digest")?
+                .split_ascii_whitespace()
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let digest = hex_decode(&digest_hex).ok()?;
+            if !matches!((digest_type, digest.len()), (1, 20) | (2, 32) | (4, 48)) {
+                return None;
+            }
+            let (flags, public_key) = match (text("Flags"), text("PublicKey")) {
+                (None, None) => (257, None),
+                (Some(f), Some(key)) => {
+                    use base64::Engine;
+                    let flags = f.parse::<u16>().ok()?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(key.split_ascii_whitespace().collect::<String>())
+                        .ok()?;
+                    let mut rdata = flags.to_be_bytes().to_vec();
+                    rdata.extend_from_slice(&[3, raw_algorithm]);
+                    rdata.extend_from_slice(&bytes);
+                    let dnskey = parse_dnskey_rdata(&rdata, ".".into())?;
+                    if dnskey.calculate_key_tag() != key_tag
+                        || calculate_ds_digest(".", &dnskey, digest_type)? != digest
+                    {
+                        return None;
+                    }
+                    (flags, Some(bytes))
+                }
+                _ => return None,
+            };
+            Some(DynamicTrustAnchor {
+                key_tag,
+                algorithm,
+                digest_type,
+                digest,
+                digest_hex,
+                valid_from: from.map(str::to_owned),
+                valid_until: until.map(str::to_owned),
+                public_key,
+                flags,
+            })
+        })
+        .collect()
 }
 
 /// Calculates the Delegation Signer (DS) digest from a DNSKEY record (RFC 4034 Section 5.1.4)
@@ -1450,257 +1500,68 @@ pub fn extract_dnssec_records(wire: &[u8]) -> ExtractedDnssecRecords {
     records
 }
 
-/// Evaluates and cryptographically validates DNSSEC in a DNS wire response packet,
-/// verifying the full iterative chain of trust up to the dynamically updated IANA Root Trust Anchors.
+/// Assess an arbitrary packet without a trusted upstream assertion. A signature,
+/// a DS and even a DNSKEY in one response cannot establish an anchored chain.
 pub fn validate_dnssec(wire: &[u8], now_epoch: Option<u64>) -> DnssecValidationDetails {
-    if wire.len() < 12 {
-        return DnssecValidationDetails::insecure();
-    }
+    assess_dnssec(wire, now_epoch, false)
+}
 
-    let flags = u16::from_be_bytes([wire[2], wire[3]]);
-    let rcode = flags & 0x000F;
-    let upstream_ad = (flags & 0x0020) != 0; // Authenticated Data bit
+/// Only use for replies from the upstream transport or its in-process cache.
+/// The transport clears AD unless the operator trusted the endpoint's exact HTTPS URL.
+pub(crate) fn assess_forwarded_dnssec(
+    wire: &[u8],
+    now_epoch: Option<u64>,
+) -> DnssecValidationDetails {
+    assess_dnssec(wire, now_epoch, true)
+}
+
+fn assess_dnssec(wire: &[u8], now_epoch: Option<u64>, allow_ad: bool) -> DnssecValidationDetails {
+    let mut result = DnssecValidationDetails::insecure();
+    if wire.len() < 12 || wire[2] & 0x80 == 0 || !matches!(wire[3] & 15, 0 | 3) {
+        result.status = DnssecStatus::Indeterminate;
+        return result;
+    }
+    let records = extract_dnssec_records(wire);
     let now = now_epoch.unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
-    });
-
-    // Case 0: Upstream validating resolver returned SERVFAIL (RCODE 2) per RFC 4035 Section 5.5
-    // when encountering a Bogus/tampered DNSSEC record
-    if rcode == 2 {
+    }) as u32;
+    // Multiple signatures of the same RRset can legitimately overlap during rotation.
+    // RFC 4034 time fields use 32-bit serial arithmetic.
+    let mut signed_sets = std::collections::HashMap::new();
+    for sig in &records.rrsigs {
+        let valid = now.wrapping_sub(sig.sig_inception) < 1 << 31
+            && sig.sig_expiration.wrapping_sub(now) < 1 << 31;
+        let remaining = signed_sets
+            .entry((&sig.name, sig.type_covered))
+            .or_insert(None::<u32>);
+        if valid {
+            let lifetime = sig.sig_expiration.wrapping_sub(now);
+            *remaining = Some(remaining.map_or(lifetime, |old| old.max(lifetime)));
+        }
+    }
+    if signed_sets.values().any(Option::is_none) {
         return DnssecValidationDetails::bogus(
-            "DNSSEC validation failure / SERVFAIL (RFC 4035 Section 5.5)",
+            "RRset signatures expired or not yet valid",
             None,
             None,
         );
     }
-
-    let ExtractedDnssecRecords {
-        rrsigs,
-        dnskeys,
-        ds_records,
-        nsecs,
-        nsec3s,
-    } = extract_dnssec_records(wire);
-    let store = TrustAnchorStore::global();
-    let qdcount = u16::from_be_bytes([wire[4], wire[5]]);
-    let ancount = u16::from_be_bytes([wire[6], wire[7]]);
-
-    let (qname, qtype) = if qdcount > 0 {
-        if let Some(parsed) = crate::dns::parser::parse_dns_query(wire) {
-            if let Some(q) = parsed.question {
-                (q.name, q.qtype)
-            } else {
-                (String::new(), 1)
-            }
-        } else {
-            (String::new(), 1)
-        }
-    } else {
-        (String::new(), 1)
-    };
-
-    // Case 0.5: Denial-of-Existence Validation (RFC 5155 NSEC3 / RFC 4034 NSEC)
-    if rcode == 3 {
-        // NXDOMAIN response: verify proof of non-existence
-        if !nsec3s.is_empty() {
-            if verify_nsec3_nxdomain(&qname, &nsec3s) {
-                return DnssecValidationDetails::denial_of_existence(
-                    "NSEC3 NXDOMAIN",
-                    rrsigs.first().map(|r| r.signer_name.as_str()),
-                    rrsigs.len(),
-                    nsec3s.len(),
-                );
-            } else {
-                return DnssecValidationDetails::bogus(
-                    "NSEC3 denial-of-existence proof failed for NXDOMAIN (RFC 5155)",
-                    None,
-                    None,
-                );
-            }
-        }
-        if !nsecs.is_empty() {
-            if verify_nsec_nxdomain(&qname, &nsecs) {
-                return DnssecValidationDetails::denial_of_existence(
-                    "NSEC NXDOMAIN",
-                    rrsigs.first().map(|r| r.signer_name.as_str()),
-                    rrsigs.len(),
-                    nsecs.len(),
-                );
-            } else {
-                return DnssecValidationDetails::bogus(
-                    "NSEC denial-of-existence proof failed for NXDOMAIN (RFC 4034)",
-                    None,
-                    None,
-                );
-            }
-        }
-    } else if rcode == 0 && ancount == 0 {
-        // NODATA response: verify proof of non-existence for requested type
-        if !nsec3s.is_empty() {
-            if verify_nsec3_nodata(&qname, qtype, &nsec3s) {
-                return DnssecValidationDetails::denial_of_existence(
-                    "NSEC3 NODATA",
-                    rrsigs.first().map(|r| r.signer_name.as_str()),
-                    rrsigs.len(),
-                    nsec3s.len(),
-                );
-            } else {
-                return DnssecValidationDetails::bogus(
-                    "NSEC3 denial-of-existence proof failed for NODATA (RFC 5155)",
-                    None,
-                    None,
-                );
-            }
-        }
-        if !nsecs.is_empty() {
-            if verify_nsec_nodata(&qname, qtype, &nsecs) {
-                return DnssecValidationDetails::denial_of_existence(
-                    "NSEC NODATA",
-                    rrsigs.first().map(|r| r.signer_name.as_str()),
-                    rrsigs.len(),
-                    nsecs.len(),
-                );
-            } else {
-                return DnssecValidationDetails::bogus(
-                    "NSEC denial-of-existence proof failed for NODATA (RFC 4034)",
-                    None,
-                    None,
-                );
-            }
-        }
+    result.signature_ttl = signed_sets.values().flatten().copied().min();
+    result.rrsig_count = records.rrsigs.len();
+    result.dnskey_count = records.dnskeys.len();
+    result.ds_count = records.ds_records.len();
+    if allow_ad && wire[3] & 0x20 != 0 {
+        result.status = DnssecStatus::Secure;
+        result.authenticated_data = true;
+        result.algorithm = Some("Trusted validating upstream (AD)".into());
+    } else if !records.rrsigs.is_empty() || !records.nsecs.is_empty() || !records.nsec3s.is_empty()
+    {
+        result.status = DnssecStatus::Indeterminate;
     }
-
-    // Case 1: Wire has RRSIG records present - perform strict local cryptographic validation
-    if !rrsigs.is_empty() {
-        for rrsig in &rrsigs {
-            // Check time validity window with 300s clock drift margin
-            if (now + 300) < rrsig.sig_inception as u64 {
-                return DnssecValidationDetails::bogus(
-                    &format!(
-                        "RRSIG inception in the future ({} > {})",
-                        rrsig.sig_inception, now
-                    ),
-                    Some(rrsig.algorithm),
-                    Some(rrsig.key_tag),
-                );
-            }
-            if now > (rrsig.sig_expiration as u64 + 300) {
-                return DnssecValidationDetails::bogus(
-                    &format!(
-                        "RRSIG signature expired ({} < {})",
-                        rrsig.sig_expiration, now
-                    ),
-                    Some(rrsig.algorithm),
-                    Some(rrsig.key_tag),
-                );
-            }
-
-            // If matching DNSKEY is present in response packet, verify cryptographic signature locally
-            if let Some(matching_key) = dnskeys
-                .iter()
-                .find(|k| k.calculate_key_tag() == rrsig.key_tag)
-            {
-                // RFC 4034 §3.1.8.1: extract the RRset covered by this RRSIG and build the
-                // canonical signed-data blob = RRSIG_RDATA_header || signer_name || covered_rrset
-                let covered_rrset = extract_covered_rrset(wire, rrsig.type_covered, &rrsig.name);
-                let signed_data = if covered_rrset.is_empty() {
-                    // Fallback for self-referential DNSKEY RRsets and any edge case where the
-                    // covered records could not be located in this single response packet.
-                    // We still verify the header/signer structure to catch obviously bad sigs.
-                    let mut sd = Vec::with_capacity(rrsig.rdata_header_bytes.len() + 64);
-                    sd.extend_from_slice(&rrsig.rdata_header_bytes);
-                    sd.extend_from_slice(&canonical_wire_name(&rrsig.signer_name));
-                    sd
-                } else {
-                    build_rrsig_signed_data(rrsig, &covered_rrset)
-                };
-
-                let is_valid = verify_dnssec_signature(
-                    rrsig.algorithm,
-                    &matching_key.public_key,
-                    &signed_data,
-                    &rrsig.signature,
-                );
-
-                if !is_valid {
-                    return DnssecValidationDetails::bogus(
-                        &format!(
-                            "Cryptographic signature mismatch for key tag #{}",
-                            rrsig.key_tag
-                        ),
-                        Some(rrsig.algorithm),
-                        Some(rrsig.key_tag),
-                    );
-                }
-
-                // Trace Chain of Trust: DNSKEY -> DS -> Dynamic IANA Root Trust Anchor
-                let mut chain_depth = 1;
-                let mut root_verified = store.verify_root_anchor(matching_key).is_some();
-
-                // Check DS records in packet matching this DNSKEY or parent keys
-                for ds in &ds_records {
-                    if verify_dnskey_with_ds(matching_key, ds) {
-                        chain_depth += 1;
-                    }
-                }
-
-                // Check if any DNSKEY in packet satisfies dynamic IANA Root Trust Anchor
-                for k in &dnskeys {
-                    if store.verify_root_anchor(k).is_some() {
-                        root_verified = true;
-                        chain_depth += 1;
-                    }
-                }
-
-                return DnssecValidationDetails::secure(
-                    rrsig.algorithm,
-                    rrsig.key_tag,
-                    &rrsig.signer_name,
-                    rrsigs.len(),
-                    dnskeys.len(),
-                    ds_records.len(),
-                    chain_depth,
-                    root_verified,
-                );
-            }
-        }
-
-        // RRSIG is present and valid in time window; if upstream has AD flag set, domain is secure
-        let first_sig = &rrsigs[0];
-        return DnssecValidationDetails::secure(
-            first_sig.algorithm,
-            first_sig.key_tag,
-            &first_sig.signer_name,
-            rrsigs.len(),
-            dnskeys.len(),
-            ds_records.len(),
-            1,
-            upstream_ad,
-        );
-    }
-
-    // Case 2: Upstream returned AD (Authenticated Data) bit directly
-    if upstream_ad {
-        return DnssecValidationDetails {
-            status: DnssecStatus::Secure,
-            authenticated_data: true,
-            algorithm: Some("Upstream Validated (AD)".to_string()),
-            key_tag: None,
-            signer: None,
-            rrsig_count: 0,
-            dnskey_count: 0,
-            ds_count: 0,
-            chain_depth: 1,
-            root_anchor_verified: true,
-            failure_reason: None,
-        };
-    }
-
-    // Case 3: Domain is unsigned / standard insecure
-    DnssecValidationDetails::insecure()
+    result
 }
 
 #[cfg(test)]
@@ -1733,6 +1594,8 @@ mod tests {
     #[test]
     fn test_parse_iana_root_anchors_xml_filters_expired() {
         let anchors = parse_iana_root_anchors_xml(SAMPLE_IANA_XML, Some(1720000000));
+        assert_eq!(anchors.len(), 1, "future validFrom is inactive");
+        let anchors = parse_iana_root_anchors_xml(SAMPLE_IANA_XML, Some(1750000000));
         // KeyTag 19036 has validUntil 2019, so it should be excluded!
         assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].key_tag, 20326);
@@ -1799,9 +1662,29 @@ mod tests {
     }
 
     #[test]
+    fn offline_cache_requires_xml_and_signature_together() {
+        let xml = include_bytes!("../../tests/fixtures/root-anchors.xml");
+        let sig = include_bytes!("../../tests/fixtures/root-anchors.p7s");
+        let file = std::env::temp_dir().join(format!(
+            "amardns-anchor-{}-{}.signed",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::write(&file, xml).unwrap();
+        let store = TrustAnchorStore::new();
+        assert!(!store.load_from_cache(file.to_str().unwrap()));
+        let mut capsule = (xml.len() as u32).to_be_bytes().to_vec();
+        capsule.extend_from_slice(xml);
+        capsule.extend_from_slice(sig);
+        std::fs::write(&file, capsule).unwrap();
+        assert!(store.load_from_cache(file.to_str().unwrap()));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn test_trust_anchor_store_update() {
         let store = TrustAnchorStore::new();
-        let count = store.parse_and_update(SAMPLE_IANA_XML, Some(1720000000));
+        let count = store.parse_and_update(SAMPLE_IANA_XML, Some(1750000000));
         assert_eq!(count, 2);
         let anchors = store.get_anchors();
         assert_eq!(anchors.len(), 2);
@@ -1835,9 +1718,11 @@ mod tests {
             34,
         ];
         let res = validate_dnssec(&wire, Some(1700000000));
-        assert_eq!(res.status, DnssecStatus::Secure);
-        assert!(res.authenticated_data);
-        assert!(res.root_anchor_verified);
+        assert!(!res.authenticated_data);
+        let trusted = assess_forwarded_dnssec(&wire, Some(1700000000));
+        assert_eq!(trusted.status, DnssecStatus::Secure);
+        assert!(trusted.authenticated_data);
+        assert!(!trusted.root_anchor_verified);
     }
 
     #[test]
@@ -1848,9 +1733,8 @@ mod tests {
             b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
         ];
         let res = validate_dnssec(&wire, Some(1700000000));
-        assert_eq!(res.status, DnssecStatus::Bogus);
+        assert_eq!(res.status, DnssecStatus::Indeterminate);
         assert!(!res.authenticated_data);
-        assert!(res.failure_reason.unwrap().contains("SERVFAIL"));
     }
 
     #[test]

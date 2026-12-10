@@ -29,4 +29,6 @@ jobs:
           tool: cargo-audit
 
       - name: Run Cargo Audit against RustSec Advisory Database
-        run: cargo audit
+        run: |
+          cargo audit
+          cargo audit --file fuzz/Cargo.lock

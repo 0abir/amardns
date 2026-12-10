@@ -7,35 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Default upstream DoH resolver feeds (primary jsDelivr CDN, Fastly mirror, and GitHub raw fallback).
-/// Evaluated on startup and periodic sync. The built-in candidate pool
-/// (all_default_candidate_configs) is always used as the fallback if all remote feeds are unreachable.
-pub const DEFAULT_UPSTREAM_FEED_CDN: &str =
-    "https://raw.githubusercontent.com/abir614/-/0/dns-upstream.json";
-pub const DEFAULT_UPSTREAM_FEED_FASTLY: &str =
-    "https://raw.githubusercontent.com/abir614/-/0/dns-upstream.json";
+/// The built-in candidate pool is used when the configured feed is unavailable.
 pub const DEFAULT_UPSTREAM_FEED_RAW: &str =
     "https://raw.githubusercontent.com/abir614/-/0/dns-upstream.json";
-
-#[allow(dead_code)]
-pub const LEGACY_UPSTREAM_URL: &str = DEFAULT_UPSTREAM_FEED_RAW;
-
-/// Official IANA Root Server Hints (13 Root Name Server clusters).
-pub const IANA_ROOT_HINTS: &[&str] = &[
-    "198.41.0.4:53",     // a.root-servers.net (Verisign)
-    "199.9.14.201:53",   // b.root-servers.net (USC-ISI)
-    "192.33.4.12:53",    // c.root-servers.net (Cogent)
-    "199.7.91.13:53",    // d.root-servers.net (University of Maryland)
-    "192.203.230.10:53", // e.root-servers.net (NASA)
-    "192.5.5.241:53",    // f.root-servers.net (Internet Systems Consortium)
-    "192.112.36.4:53",   // g.root-servers.net (US Department of Defense)
-    "198.97.190.53:53",  // h.root-servers.net (US Army Research Lab)
-    "192.36.148.17:53",  // i.root-servers.net (Netnod)
-    "192.58.128.30:53",  // j.root-servers.net (Verisign)
-    "193.0.14.129:53",   // k.root-servers.net (RIPE NCC)
-    "199.7.83.42:53",    // l.root-servers.net (ICANN)
-    "202.12.27.33:53",   // m.root-servers.net (WIDE Project)
-];
+const MAX_FEED_BYTES: usize = 256 * 1024;
+const MAX_CANDIDATES: usize = 128;
+const MAX_CONCURRENT_PROBES: usize = 12;
 
 type InFlightMap =
     std::collections::HashMap<String, tokio::sync::broadcast::Sender<(Vec<u8>, String)>>;
@@ -314,6 +291,8 @@ enum UpstreamPayload {
 }
 
 pub struct UpstreamPool {
+    trusted_validators: std::collections::HashSet<String>,
+    probe_slots: Arc<tokio::sync::Semaphore>,
     client: reqwest::Client,
     upstreams: RwLock<Vec<Arc<UpstreamNode>>>,
     cached_ranked: RwLock<Arc<Vec<Arc<UpstreamNode>>>>,
@@ -329,6 +308,10 @@ impl Default for UpstreamPool {
 }
 
 impl UpstreamPool {
+    pub fn trusted_validator_count(&self) -> usize {
+        self.trusted_validators.len()
+    }
+
     /// Comprehensive built-in candidate pool of high-reputation public DoH resolvers matching dns-upstream.json
     pub fn all_default_candidate_configs() -> Vec<UpstreamConfig> {
         vec![
@@ -546,6 +529,7 @@ impl UpstreamPool {
 
     pub fn new() -> Self {
         let client = crate::http_client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(3000))
             .pool_idle_timeout(Duration::from_secs(120))
             .pool_max_idle_per_host(64)
@@ -556,7 +540,7 @@ impl UpstreamPool {
             .http2_keep_alive_timeout(Duration::from_secs(5))
             .user_agent("AmarDNS/1.0")
             .build()
-            .unwrap_or_default();
+            .expect("initialize upstream HTTPS client");
 
         let default_upstreams: Vec<Arc<UpstreamNode>> = Self::default_upstreams_config()
             .into_iter()
@@ -567,6 +551,14 @@ impl UpstreamPool {
         sorted.sort_by_key(|a| a.rank_key());
 
         Self {
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES)),
+            trusted_validators: std::env::var("DNSSEC_TRUSTED_UPSTREAMS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|url| url.starts_with("https://"))
+                .map(str::to_owned)
+                .collect(),
             client,
             upstreams: RwLock::new(default_upstreams),
             cached_ranked: RwLock::new(Arc::new(sorted)),
@@ -574,6 +566,17 @@ impl UpstreamPool {
             singleflight: Singleflight::new(),
             hedged_wins: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_local_fixture(&self, address: std::net::SocketAddr) {
+        assert!(address.ip().is_loopback());
+        *self.upstreams.write() = vec![Arc::new(UpstreamNode::new(UpstreamConfig {
+            provider: "Fixture".into(),
+            url: format!("http://{address}/dns-query"),
+            aura: "high".into(),
+        }))];
+        self.recompute_ranks();
     }
 
     pub fn candidate_count(&self) -> usize {
@@ -587,7 +590,7 @@ impl UpstreamPool {
 
     #[allow(dead_code)]
     pub fn set_candidates(&self, cfgs: Vec<UpstreamConfig>) {
-        *self.candidates.write() = cfgs;
+        *self.candidates.write() = cfgs.into_iter().take(MAX_CANDIDATES).collect();
     }
 
     /// Recomputes and caches the ranked list of upstreams based on latest latency and health.
@@ -644,12 +647,15 @@ impl UpstreamPool {
                     .header("content-type", "application/dns-message")
                     .header("accept", "application/dns-message")
                     .timeout(Duration::from_millis(1500))
-                    .body(wire)
+                    .body(wire.clone())
                     .send()
                     .await;
 
                 if let Ok(resp) = res {
-                    if resp.status().is_success() {
+                    if read_dns_response(resp, &wire, false)
+                        .await
+                        .is_some_and(|wire| wire[3] & 15 == 0)
+                    {
                         let lat = start.elapsed().as_millis().max(1) as u32;
                         node.record_success(lat);
                     }
@@ -664,17 +670,9 @@ impl UpstreamPool {
 
     /// Resolves DNS wire query using ultra-fast hedged queries across the top 2 resolvers
     pub async fn resolve(&self, query_wire: &[u8]) -> Option<(Vec<u8>, String)> {
-        let key = match crate::dns::parser::parse_dns_query(query_wire).and_then(|p| p.question) {
-            Some(q) => format!("{}:{}", q.name, q.qtype),
-            None => {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                query_wire.hash(&mut hasher);
-                format!("wire-{}", hasher.finish())
-            }
-        };
-
-        self.singleflight.do_call(&key, || async {
+        let wire = crate::dns::parser::prepare_forwarded_query(query_wire)?;
+        let key_bytes = wire.get(2..)?;
+        let lookup = || async {
             let nodes = self.ranked_nodes();
             if nodes.is_empty() {
                 return None;
@@ -692,15 +690,9 @@ impl UpstreamPool {
                 None
             };
             let client = self.client.clone();
-            let wire = crate::dns::parser::ensure_edns0_do_bit(query_wire);
-            // ECS privacy: strip client subnet from outbound queries (RFC 7871)
-            let wire = crate::dns::parser::process_ecs_option(
-                &wire,
-                crate::dns::parser::EcsMode::Strip,
-            );
-
             let execute_query = |node: Arc<UpstreamNode>, wire: Vec<u8>| {
                 let client = client.clone();
+                let trust_ad = self.trusted_validators.contains(&node.url);
                 async move {
                     let start = std::time::Instant::now();
                     node.pulls.fetch_add(1, Ordering::Relaxed);
@@ -717,7 +709,7 @@ impl UpstreamPool {
                         .await;
 
                     if let Ok(response) = res {
-                        resolved = read_dns_response(response).await;
+                        resolved = read_dns_response(response, &wire, trust_ad).await;
                     }
 
                     // 2. Fallback to GET if POST failed
@@ -735,7 +727,7 @@ impl UpstreamPool {
                             .send()
                             .await
                         {
-                            resolved = read_dns_response(resp).await;
+                            resolved = read_dns_response(resp, &wire, trust_ad).await;
                         }
                     }
 
@@ -784,59 +776,17 @@ impl UpstreamPool {
                     }
                 }
             }
-        }).await
-    }
-
-    /// Try IANA root servers for authoritative answers when the DoH upstreams fail.
-    /// Root referrals require iterative resolution and are discarded here.
-    pub async fn resolve_root_hints(&self, query_wire: &[u8]) -> Option<(Vec<u8>, String)> {
-        let wire = crate::dns::parser::ensure_edns0_do_bit(query_wire);
-        let wire =
-            crate::dns::parser::process_ecs_option(&wire, crate::dns::parser::EcsMode::Strip);
-        let wire = crate::dns::parser::apply_dns0x20_randomization(&wire);
-
-        let mut tasks = tokio::task::JoinSet::new();
-        let rng = ring::rand::SystemRandom::new();
-        for &hint in IANA_ROOT_HINTS.iter().take(3) {
-            let wire_c = wire.clone();
-            let hint_str = hint.to_string();
-            let mut rng_txid = [0u8; 2];
-            if ring::rand::SecureRandom::fill(&rng, &mut rng_txid).is_err() {
-                continue;
-            }
-            tasks.spawn(async move {
-                // RFC 5452: Source port randomization via ephemeral UDP socket binding
-                let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
-                if let Ok(addr) = hint_str.parse::<std::net::SocketAddr>() {
-                    // RFC 5452: Cryptographically random 16-bit query ID per outgoing request
-                    let mut outgoing = wire_c;
-                    if outgoing.len() >= 2 {
-                        outgoing[0..2].copy_from_slice(&rng_txid);
-                    }
-                    // Connect socket directly to root server to reject spoofed UDP packets from other origins
-                    if sock.connect(addr).await.is_ok() && sock.send(&outgoing).await.is_ok() {
-                        let mut buf = [0u8; 4096];
-                        if let Ok(Ok(len)) =
-                            tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut buf))
-                                .await
-                        {
-                            // Strict RFC 5452 verification: 16-bit TxID must match outgoing random ID
-                            if len >= 12 && buf[0..2] == rng_txid && buf[2] & 0x86 == 0x84 {
-                                return Some((buf[..len].to_vec(), "Root".to_string()));
-                            }
-                        }
-                    }
-                }
-                None
-            });
-        }
-
-        while let Some(completed) = tasks.join_next().await {
-            if let Ok(Some(res)) = completed {
-                return Some(res);
-            }
-        }
-        None
+        };
+        // The ID may vary between callers. Every other byte can affect the answer.
+        let mut resolved = if key_bytes.len() <= 512 {
+            self.singleflight
+                .do_call(&to_base64_url(key_bytes), lookup)
+                .await
+        } else {
+            lookup().await
+        }?;
+        resolved.0[..2].copy_from_slice(&query_wire[..2]);
+        Some(resolved)
     }
 
     pub async fn sync_and_rank(&self) -> Result<usize, String> {
@@ -850,124 +800,63 @@ impl UpstreamPool {
             .ok()
             .filter(|s| !s.trim().is_empty());
 
-        let feed_urls = if let Some(url) = explicit_feed {
-            vec![url]
-        } else {
-            vec![
-                format!("{}?_t={}", DEFAULT_UPSTREAM_FEED_CDN, now_sec),
-                format!("{}?_t={}", DEFAULT_UPSTREAM_FEED_FASTLY, now_sec),
-                format!("{}?_t={}", DEFAULT_UPSTREAM_FEED_RAW, now_sec),
-            ]
-        };
-
+        let feed_url =
+            explicit_feed.unwrap_or_else(|| format!("{DEFAULT_UPSTREAM_FEED_RAW}?_t={now_sec}"));
         let mut cfgs = Self::all_default_candidate_configs();
-        let mut loaded_remote = false;
-
-        for feed_url in &feed_urls {
-            match self
+        let feed = async {
+            let response = self
                 .client
-                .get(feed_url)
-                .timeout(Duration::from_millis(4000))
+                .get(&feed_url)
+                .timeout(Duration::from_secs(4))
                 .send()
                 .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(payload) = resp.json::<UpstreamPayload>().await {
-                        let fetched = match payload {
-                            UpstreamPayload::Wrapped { dns_over_https } => dns_over_https,
-                            UpstreamPayload::Direct(list) => list,
-                        };
-                        let valid_fetched: Vec<_> = fetched
-                            .into_iter()
-                            .filter(|c| c.url.starts_with("https://"))
-                            .collect();
-                        if !valid_fetched.is_empty() {
-                            tracing::info!(
-                                "[upstream] Loaded {} candidate upstreams from {}",
-                                valid_fetched.len(),
-                                feed_url
-                            );
-                            cfgs = valid_fetched;
-                            loaded_remote = true;
-                            break;
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    tracing::warn!(
-                        "[upstream] Upstream feed URL {} returned HTTP {}",
-                        feed_url,
-                        resp.status()
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[upstream] Failed to fetch upstreams from {}: {}",
-                        feed_url,
-                        e
-                    );
-                }
+                .ok()?;
+            let body = crate::http_client::bounded_text(response, MAX_FEED_BYTES).await?;
+            let payload: UpstreamPayload = serde_json::from_str(&body).ok()?;
+            let entries = match payload {
+                UpstreamPayload::Wrapped { dns_over_https } => dns_over_https,
+                UpstreamPayload::Direct(entries) => entries,
+            };
+            if entries.len() > MAX_CANDIDATES {
+                return None;
             }
+            let mut seen = std::collections::HashSet::new();
+            let valid: Vec<_> = entries
+                .into_iter()
+                .filter(|c| {
+                    c.url.len() <= 2048
+                        && c.provider.len() <= 128
+                        && c.aura.len() <= 32
+                        && reqwest::Url::parse(&c.url).is_ok_and(|url| {
+                            url.scheme() == "https"
+                                && url.host().is_some()
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.fragment().is_none()
+                                && seen.insert(url)
+                        })
+                })
+                .collect();
+            (!valid.is_empty()).then_some(valid)
         }
-
-        if !loaded_remote {
-            tracing::info!(
-                "[upstream] Remote upstream feeds not reachable; using built-in hardened pool ({} candidates)",
-                cfgs.len()
-            );
+        .await;
+        if let Some(remote) = feed {
+            cfgs = remote;
+        } else {
+            tracing::warn!("Upstream feed unavailable or invalid; using built-in resolvers");
         }
 
         *self.candidates.write() = cfgs.clone();
-
-        // Probe packet: query for cloudflare.com A record
-        const PROBE_PACKET: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\ncloudflare\x03com\x00\x00\x01\x00\x01";
-        const PROBE_B64: &str = "EjQBAAABAAAAAAAACmNsb3VkZmxhcmUDY29tAAABAAE";
 
         // Probe all candidates in parallel
         let mut tasks = Vec::new();
         for cfg in cfgs {
             let client = self.client.clone();
+            let slots = self.probe_slots.clone();
             tasks.push(tokio::spawn(async move {
-                let start = Instant::now();
-                let mut ok = false;
-                let mut latency = 9999;
-
-                let res = client
-                    .post(&cfg.url)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .timeout(Duration::from_millis(2500))
-                    .body(PROBE_PACKET.to_vec())
-                    .send()
-                    .await;
-
-                if let Ok(r) = res {
-                    if r.status().is_success() {
-                        ok = true;
-                        latency = start.elapsed().as_millis().max(1) as u32;
-                    }
-                }
-
-                if !ok {
-                    let get_url = if cfg.url.contains('?') {
-                        format!("{}&dns={}", cfg.url, PROBE_B64)
-                    } else {
-                        format!("{}?dns={}", cfg.url, PROBE_B64)
-                    };
-                    if let Ok(r) = client
-                        .get(&get_url)
-                        .header("accept", "application/dns-message")
-                        .timeout(Duration::from_millis(2500))
-                        .send()
-                        .await
-                    {
-                        if r.status().is_success() {
-                            ok = true;
-                            latency = start.elapsed().as_millis().max(1) as u32;
-                        }
-                    }
-                }
-
+                let _slot = slots.acquire().await.expect("probe semaphore remains open");
+                let (ok, latency) =
+                    probe_resolver(&client, &cfg.url, Duration::from_millis(2500)).await;
                 let node = UpstreamNode {
                     provider: normalize_provider_name(&cfg.provider),
                     url: cfg.url,
@@ -1021,9 +910,6 @@ impl UpstreamPool {
 
     /// Periodically probes all active upstreams concurrently with a lightweight query to ensure real-time metrics
     pub async fn probe_active_upstreams(&self) {
-        const PROBE_PACKET: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\ncloudflare\x03com\x00\x00\x01\x00\x01";
-        const PROBE_B64: &str = "EjQBAAABAAAAAAAACmNsb3VkZmxhcmUDY29tAAABAAE";
-
         let nodes = {
             let guard = self.upstreams.read();
             guard.clone()
@@ -1032,47 +918,11 @@ impl UpstreamPool {
         let mut tasks = Vec::new();
         for node in nodes {
             let client = self.client.clone();
+            let slots = self.probe_slots.clone();
             tasks.push(tokio::spawn(async move {
-                let start = Instant::now();
-                let mut ok = false;
-                let mut latency = 9999;
-
-                let res = client
-                    .post(&node.url)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .timeout(Duration::from_millis(2500))
-                    .body(PROBE_PACKET.to_vec())
-                    .send()
-                    .await;
-
-                if let Ok(r) = res {
-                    if r.status().is_success() {
-                        ok = true;
-                        latency = start.elapsed().as_millis().max(1) as u32;
-                    }
-                }
-
-                if !ok {
-                    let get_url = if node.url.contains('?') {
-                        format!("{}&dns={}", node.url, PROBE_B64)
-                    } else {
-                        format!("{}?dns={}", node.url, PROBE_B64)
-                    };
-                    if let Ok(r) = client
-                        .get(&get_url)
-                        .header("accept", "application/dns-message")
-                        .timeout(Duration::from_millis(2500))
-                        .send()
-                        .await
-                    {
-                        if r.status().is_success() {
-                            ok = true;
-                            latency = start.elapsed().as_millis().max(1) as u32;
-                        }
-                    }
-                }
-
+                let _slot = slots.acquire().await.expect("probe semaphore remains open");
+                let (ok, latency) =
+                    probe_resolver(&client, &node.url, Duration::from_millis(2500)).await;
                 node.pulls.fetch_add(1, Ordering::Relaxed);
                 if ok {
                     node.record_success(latency);
@@ -1245,53 +1095,14 @@ impl UpstreamPool {
             return (0, 0);
         }
 
-        const PROBE_PACKET: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\ncloudflare\x03com\x00\x00\x01\x00\x01";
-        const PROBE_B64: &str = "EjQBAAABAAAAAAAACmNsb3VkZmxhcmUDY29tAAABAAE";
-
         let mut tasks = Vec::new();
         for cfg in available_candidates {
             let client = self.client.clone();
+            let slots = self.probe_slots.clone();
             tasks.push(tokio::spawn(async move {
-                let start = Instant::now();
-                let mut ok = false;
-                let mut latency = 9999;
-
-                let res = client
-                    .post(&cfg.url)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .timeout(Duration::from_millis(2000))
-                    .body(PROBE_PACKET.to_vec())
-                    .send()
-                    .await;
-
-                if let Ok(r) = res {
-                    if r.status().is_success() {
-                        ok = true;
-                        latency = start.elapsed().as_millis().max(1) as u32;
-                    }
-                }
-
-                if !ok {
-                    let get_url = if cfg.url.contains('?') {
-                        format!("{}&dns={}", cfg.url, PROBE_B64)
-                    } else {
-                        format!("{}?dns={}", cfg.url, PROBE_B64)
-                    };
-                    if let Ok(r) = client
-                        .get(&get_url)
-                        .header("accept", "application/dns-message")
-                        .timeout(Duration::from_millis(2000))
-                        .send()
-                        .await
-                    {
-                        if r.status().is_success() {
-                            ok = true;
-                            latency = start.elapsed().as_millis().max(1) as u32;
-                        }
-                    }
-                }
-
+                let _slot = slots.acquire().await.expect("probe semaphore remains open");
+                let (ok, latency) =
+                    probe_resolver(&client, &cfg.url, Duration::from_millis(2000)).await;
                 (ok, latency, cfg)
             }));
         }
@@ -1352,6 +1163,7 @@ impl UpstreamPool {
                     "p99": p99,
                     "errors": errs,
                     "totalErrors": errs,
+                    "successes": successes,
                     "pulls": pulls,
                     "hits": pulls,
                     "errorRatePct": err_pct.round() as u64,
@@ -1372,16 +1184,17 @@ impl UpstreamPool {
             .collect();
 
         if healthy_nodes.is_empty() {
-            return self.resolve(query_wire).await;
+            return None;
         }
 
         let mut attempts = tokio::task::JoinSet::new();
         let client = self.client.clone();
-        let wire_do = crate::dns::parser::ensure_edns0_do_bit(query_wire);
+        let wire_do = crate::dns::parser::prepare_forwarded_query(query_wire)?;
 
         for node in healthy_nodes {
             let wire = wire_do.clone();
             let client = client.clone();
+            let trust_ad = self.trusted_validators.contains(&node.url);
             attempts.spawn(async move {
                 let start = Instant::now();
                 node.pulls.fetch_add(1, Ordering::Relaxed);
@@ -1390,12 +1203,12 @@ impl UpstreamPool {
                     .header("content-type", "application/dns-message")
                     .header("accept", "application/dns-message")
                     .timeout(Duration::from_millis(2000))
-                    .body(wire)
+                    .body(wire.clone())
                     .send()
                     .await;
 
                 if let Ok(response) = res {
-                    if let Some(bytes) = read_dns_response(response).await {
+                    if let Some(bytes) = read_dns_response(response, &wire, trust_ad).await {
                         let latency = start.elapsed().as_millis() as u32;
                         node.record_success(latency);
                         return Some((bytes, node.provider.clone()));
@@ -1414,54 +1227,57 @@ impl UpstreamPool {
     }
 }
 
-async fn read_dns_response(mut response: reqwest::Response) -> Option<Vec<u8>> {
-    const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
-    if !response.status().is_success()
-        || response.content_length().is_some_and(|len| len > MAX_DNS_MESSAGE as u64)
-    {
+async fn probe_resolver(client: &reqwest::Client, url: &str, timeout: Duration) -> (bool, u32) {
+    const QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0acloudflare\x03com\x00\x00\x01\x00\x01";
+    let start = Instant::now();
+    let post = client
+        .post(url)
+        .header("content-type", "application/dns-message")
+        .body(QUERY);
+    let Ok(mut get_url) = reqwest::Url::parse(url) else {
+        return (false, 9999);
+    };
+    get_url
+        .query_pairs_mut()
+        .append_pair("dns", &to_base64_url(QUERY));
+    let get = client.get(get_url);
+    for request in [post, get] {
+        if let Ok(http) = request
+            .header("accept", "application/dns-message")
+            .timeout(timeout)
+            .send()
+            .await
+            && read_dns_response(http, QUERY, false)
+                .await
+                .is_some_and(|wire| wire[3] & 15 == 0)
+        {
+            return (true, start.elapsed().as_millis().max(1) as u32);
+        }
+    }
+    (false, 9999)
+}
+
+async fn read_dns_response(
+    response: reqwest::Response,
+    query: &[u8],
+    trust_ad: bool,
+) -> Option<Vec<u8>> {
+    let mut wire = crate::http_client::bounded_bytes(response, usize::from(u16::MAX)).await?;
+    if !crate::dns::parser::response_matches_query(query, &wire) {
         return None;
     }
-
-    let mut wire = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if chunk.len() > MAX_DNS_MESSAGE - wire.len() {
-            return None;
-        }
-        wire.extend_from_slice(&chunk);
+    if !trust_ad
+        || query[3] & 0x10 != 0
+        || (query[3] & 0x20 == 0 && !crate::dns::parser::dnssec_ok(query))
+    {
+        wire[3] &= !0x20;
     }
-    (wire.len() >= 12).then_some(wire)
+    Some(wire)
 }
 
 fn to_base64_url(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let cap = (input.len() * 4).div_ceil(3);
-    let mut out = String::with_capacity(cap);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() {
-            input[i + 1] as u32
-        } else {
-            0
-        };
-        let b2 = if i + 2 < input.len() {
-            input[i + 2] as u32
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        }
-        i += 3;
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input)
 }
 
 #[cfg(test)]

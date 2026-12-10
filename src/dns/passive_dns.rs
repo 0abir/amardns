@@ -18,7 +18,8 @@ pub struct PassiveDnsEntry {
 #[derive(Default)]
 struct DomainRecord {
     entries: VecDeque<PassiveDnsEntry>,
-    last_ip_set: Vec<String>,
+    last_ips: [Vec<IpAddr>; 2],
+    last_drift: Option<(u64, String, String)>,
 }
 
 pub struct PassiveDnsStore {
@@ -50,7 +51,13 @@ impl PassiveDnsStore {
         }
         let now = Self::now_secs();
         let clean = domain.trim_end_matches('.').to_ascii_lowercase();
-        let new_ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+        let mut families = [Vec::new(), Vec::new()];
+        for ip in ips {
+            let family = &mut families[usize::from(ip.is_ipv6())];
+            if family.len() < MAX_ENTRIES_PER_DOMAIN && !family.contains(ip) {
+                family.push(*ip);
+            }
+        }
 
         let mut map = self.inner.write();
         if map.len() >= MAX_TRACKED_DOMAINS && !map.contains_key(&clean) {
@@ -71,33 +78,38 @@ impl PassiveDnsStore {
             rec.entries.pop_front();
         }
 
-        // Detect drift: new IP set differs from last observed set
-        let mut drift_old: Option<Vec<String>> = None;
-        if !rec.last_ip_set.is_empty() {
-            let mut old_sorted = rec.last_ip_set.clone();
-            let mut new_sorted = new_ip_strs.clone();
-            old_sorted.sort();
-            new_sorted.sort();
-            if old_sorted != new_sorted {
-                drift_old = Some(rec.last_ip_set.clone());
-                self.drift_events.fetch_add(1, Ordering::Relaxed);
-            }
+        if rec.entries.is_empty() {
+            rec.last_ips = Default::default();
         }
-
-        // Insert entries
-        for ip_str in &new_ip_strs {
-            if rec.entries.len() >= MAX_ENTRIES_PER_DOMAIN {
-                rec.entries.pop_front();
+        let mut drift_old = Vec::new();
+        for (old, mut new) in rec.last_ips.iter_mut().zip(families) {
+            if new.is_empty() {
+                continue;
             }
-            rec.entries.push_back(PassiveDnsEntry {
-                ip: ip_str.clone(),
-                seen_at: now,
-            });
+            new.sort_unstable();
+            if !old.is_empty() && *old != new {
+                let before = old.iter().map(ToString::to_string).collect::<Vec<_>>();
+                let after = new.iter().map(ToString::to_string).collect::<Vec<_>>();
+                rec.last_drift = Some((now, before.join(", "), after.join(", ")));
+                drift_old.extend(before);
+            }
+            for ip in &new {
+                if rec.entries.len() >= MAX_ENTRIES_PER_DOMAIN {
+                    rec.entries.pop_front();
+                }
+                rec.entries.push_back(PassiveDnsEntry {
+                    ip: ip.to_string(),
+                    seen_at: now,
+                });
+            }
+            *old = new;
         }
-        rec.last_ip_set = new_ip_strs;
+        if !drift_old.is_empty() {
+            self.drift_events.fetch_add(1, Ordering::Relaxed);
+        }
         self.total_observations.fetch_add(1, Ordering::Relaxed);
 
-        drift_old
+        (!drift_old.is_empty()).then_some(drift_old)
     }
 
     /// Returns the timeline (most recent first) for a domain.
@@ -123,27 +135,17 @@ impl PassiveDnsStore {
         let now = Self::now_secs();
         let map = self.inner.read();
         let cutoff = now.saturating_sub(3600);
-        let mut out = Vec::new();
-        for (domain, rec) in map.iter() {
-            let entries: Vec<&PassiveDnsEntry> =
-                rec.entries.iter().filter(|e| e.seen_at >= cutoff).collect();
-            if entries.len() >= 2 {
-                if let (Some(first), Some(last)) = (entries.last(), entries.first()) {
-                    if first.ip != last.ip {
-                        out.push(serde_json::json!({
-                            "domain": domain,
-                            "newIp": last.ip,
-                            "oldIp": first.ip,
-                            "seenAt": last.seen_at
-                        }));
-                        if out.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
+        let mut events: Vec<_> = map
+            .iter()
+            .filter_map(|(domain, record)| {
+                let (time, old, new) = record.last_drift.as_ref()?;
+                (*time >= cutoff).then_some((*time, domain, old, new))
+            })
+            .collect();
+        events.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        events.into_iter().take(limit).map(|(time, domain, old, new)| {
+            serde_json::json!({"domain": domain, "newIp": new, "oldIp": old, "seenAt": time})
+        }).collect()
     }
 
     /// Prunes expired timeline entries from all tracked domains and drops empty domain records.
@@ -168,5 +170,24 @@ impl PassiveDnsStore {
 impl Default for PassiveDnsStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drift_compares_distinct_records_of_the_same_family() {
+        let store = PassiveDnsStore::new();
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        for ips in [&[a, b][..], &[v6], &[b, a, a]] {
+            assert!(store.record("host.test", ips).is_none());
+        }
+        assert!(store.get_recent_drifts(1).is_empty());
+        assert!(store.record("host.test", &[b]).is_some());
+        assert_eq!(store.get_recent_drifts(1)[0]["newIp"], "192.0.2.2");
     }
 }

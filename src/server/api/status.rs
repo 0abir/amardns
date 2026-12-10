@@ -16,6 +16,32 @@ use crate::ui::gateway::GATEWAY_HTML;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/assets/dashboard.js",
+            get(async || {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../../ui/dashboard.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/gateway.js",
+            get(async || {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../../ui/gateway.js"),
+                )
+            }),
+        )
+        .route("/live", get(async || StatusCode::OK))
+        .route("/ready", get(health_handler))
         .route("/health", get(health_handler))
         .route("/api/session", post(create_browser_session))
         .route("/favicon.ico", get(favicon_handler))
@@ -35,16 +61,21 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     let upstreams = state.upstreams.snapshot();
     let healthy_upstreams = upstreams
         .iter()
-        .filter(|u| u.get("healthy").and_then(|h| h.as_bool()).unwrap_or(true))
+        .filter(|u| {
+            u.get("healthy").and_then(|h| h.as_bool()).unwrap_or(false)
+                && u["successes"].as_u64().unwrap_or(0) > 0
+        })
         .count();
     let total_upstreams = upstreams.len();
 
     let bloom_ready = state.threat_bloom.read().count() > 0;
 
-    let (wal_bytes, _) = state.wal.get_stats();
-    let wal_ok = wal_bytes > 0 || state.wal.is_open();
+    let wal_ok = state.wal.is_open();
 
-    let is_healthy = healthy_upstreams > 0 && wal_ok;
+    let feed_required = state.blocking_enabled.load(Ordering::Relaxed);
+    let whitelist_ready = state.feed_whitelist.read().bloom.count() > 0;
+    let is_healthy =
+        healthy_upstreams > 0 && wal_ok && (!feed_required || (bloom_ready && whitelist_ready));
 
     let body = serde_json::json!({
         "status": if is_healthy { "ok" } else { "degraded" },
@@ -53,6 +84,7 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             "total": total_upstreams
         },
         "bloomReady": bloom_ready,
+        "whitelistReady": whitelist_ready,
         "walOk": wal_ok,
     });
 
@@ -212,27 +244,27 @@ pub async fn prometheus_metrics_handler(
     );
     counter!(
         "amardns_dnssec_validations",
-        "DNSSEC cryptographic validations evaluated",
+        "Forwarded answers assessed for DNSSEC status",
         m.dnssec_validations.load(Ordering::Relaxed)
     );
     counter!(
         "amardns_dnssec_secure",
-        "DNSSEC cryptographically secure positive validations (AD=1)",
+        "Authenticated data reported by a trusted validating upstream",
         m.dnssec_secure.load(Ordering::Relaxed)
     );
     counter!(
         "amardns_dnssec_bogus",
-        "DNSSEC bogus or tampered signatures rejected",
+        "Responses rejected during DNSSEC consistency checks",
         m.dnssec_bogus.load(Ordering::Relaxed)
     );
     counter!(
         "amardns_dnssec_insecure",
-        "DNSSEC unsigned domain validations",
+        "Forwarded answers classified as insecure",
         m.dnssec_insecure.load(Ordering::Relaxed)
     );
     counter!(
         "amardns_dnssec_denial_of_existence",
-        "DNSSEC NSEC/NSEC3 cryptographic denial-of-existence proofs verified",
+        "Local DNSSEC denial-of-existence verifications",
         m.dnssec_denial_of_existence.load(Ordering::Relaxed)
     );
     counter!(
@@ -322,8 +354,7 @@ pub async fn prometheus_metrics_handler(
         healthy_up
     );
 
-    let raw_rss_mb = crate::telemetry::metrics::get_process_rss_mb();
-    let rss_mb = ((raw_rss_mb + state.config.base_mem) * 10.0).round() / 10.0;
+    let rss_mb = crate::telemetry::metrics::get_process_rss_mb();
     gauge!(
         "amardns_process_rss_mb",
         "Process actual memory usage in megabytes (base memory + RSS)",
@@ -331,7 +362,7 @@ pub async fn prometheus_metrics_handler(
     );
     gauge!(
         "amardns_process_resident_memory_bytes",
-        "Process actual memory usage in bytes (base memory + RSS)",
+        "Resident memory usage in bytes",
         (rss_mb * 1024.0 * 1024.0) as u64
     );
 
@@ -370,7 +401,10 @@ pub async fn favicon_handler() -> Response {
     (StatusCode::NO_CONTENT, "").into_response()
 }
 
-async fn create_browser_session(State(state): State<Arc<AppState>>, mut headers: HeaderMap) -> Response {
+async fn create_browser_session(
+    State(state): State<Arc<AppState>>,
+    mut headers: HeaderMap,
+) -> Response {
     let Some(credential) = crate::security::auth::extract_auth_candidate(None, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -384,8 +418,16 @@ async fn create_browser_session(State(state): State<Arc<AppState>>, mut headers:
         AuthRole::View => ("amardns_view_session", credential, 900),
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
-    let cookie = format!("{name}={token}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Strict");
-    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie), (header::CACHE_CONTROL, "no-store".into())]).into_response()
+    let cookie =
+        format!("{name}={token}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Strict");
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+    )
+        .into_response()
 }
 
 pub async fn dashboard_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -418,7 +460,10 @@ pub async fn dashboard_handler(State(state): State<Arc<AppState>>, headers: Head
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
+                (
+                    header::CACHE_CONTROL,
+                    "no-cache, no-store, must-revalidate, max-age=0",
+                ),
                 (header::PRAGMA, "no-cache"),
                 (header::EXPIRES, "0"),
             ],
@@ -430,7 +475,10 @@ pub async fn dashboard_handler(State(state): State<Arc<AppState>>, headers: Head
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
+                (
+                    header::CACHE_CONTROL,
+                    "no-cache, no-store, must-revalidate, max-age=0",
+                ),
                 (header::PRAGMA, "no-cache"),
                 (header::EXPIRES, "0"),
             ],
@@ -486,13 +534,17 @@ pub async fn status_handler(
                         (header::SET_COOKIE, cookie),
                         (header::CACHE_CONTROL, "no-store".into()),
                     ],
-                ).into_response();
+                )
+                    .into_response();
             }
             return (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
+                    (
+                        header::CACHE_CONTROL,
+                        "no-cache, no-store, must-revalidate, max-age=0",
+                    ),
                     (header::PRAGMA, "no-cache"),
                     (header::EXPIRES, "0"),
                 ],
@@ -504,7 +556,10 @@ pub async fn status_handler(
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate, max-age=0"),
+                    (
+                        header::CACHE_CONTROL,
+                        "no-cache, no-store, must-revalidate, max-age=0",
+                    ),
                     (header::PRAGMA, "no-cache"),
                     (header::EXPIRES, "0"),
                 ],
@@ -598,7 +653,10 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
 
     let (cache_len, cache_bytes, cache_mem_mb, cache_max_cap) = state.cache.get_stats();
     let (wal_bytes, wal_mb) = state.wal.get_stats();
-    let total_records = state.wal.total_records().max((blk_cnt + wl_cnt + bp_cnt) as u64);
+    let total_records = state
+        .wal
+        .total_records()
+        .max((blk_cnt + wl_cnt + bp_cnt) as u64);
 
     let raw_rss_mb = crate::telemetry::metrics::get_process_rss_mb();
     let rss_mb = ((raw_rss_mb + state.config.base_mem) * 10.0).round() / 10.0;
@@ -742,6 +800,7 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
         }
     };
 
+    let machine_logs = crate::telemetry::machine_logs::get_machine_logs();
     let status = serde_json::json!({
         "isolateId": fly_machine_id,
         "region": fly_region.clone(),
@@ -757,18 +816,20 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "activeIps": active_ips,
             "deviceList": devices_list,
             "memory": {
-                "rssMB": rss_mb,
+                "rssMB": raw_rss_mb,
+                "budgetedMB": rss_mb,
                 "rawRssMB": raw_rss_mb,
-                "actualMemMB": rss_mb,
+                "actualMemMB": raw_rss_mb,
                 "engine": "Rust (Zero GC)",
                 "totalCapMB": state.config.total_mem_cap,
                 "baseMemMB": state.config.base_mem
             }
         },
         "memory": {
-            "rssMB": rss_mb,
+            "rssMB": raw_rss_mb,
+                "budgetedMB": rss_mb,
             "rawRssMB": raw_rss_mb,
-            "actualMemMB": rss_mb,
+            "actualMemMB": raw_rss_mb,
             "engine": "Rust (Zero GC)",
             "totalCapMB": state.config.total_mem_cap,
             "baseMemMB": state.config.base_mem
@@ -829,7 +890,7 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "brainLoading": false,
             "brainUtilization": brain_util,
             "brainVersion": brain_version,
-            "machineLogs": crate::telemetry::machine_logs::get_machine_logs(),
+            "machineLogs": &machine_logs,
             "learningCycles": brain_cycles,
             "domainIQSize": domain_iq_size,
             "markovSize": markov_size,
@@ -907,7 +968,8 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "hotDomains": hot_domains
         },
         "config": {
-            "hedgeMs": 20,
+            "hedgeMs": 8,
+            "thirdAttemptMs": 20,
             "fetchTimeoutMs": 3000,
             "cooldownMs": 10000,
             "swrFactor": 0.8,
@@ -929,9 +991,9 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "upstreamCandidates": state.upstreams.candidate_count(),
             "upstreamLastSync": upstream_last_sync_val
         },
-        "machineLogs": crate::telemetry::machine_logs::get_machine_logs(),
+        "machineLogs": &machine_logs,
         "intelligence": {
-            "machineLogs": crate::telemetry::machine_logs::get_machine_logs(),
+            "machineLogs": &machine_logs,
             "blockFacebook": state.block_facebook.load(Ordering::Relaxed),
             "instantBlockEnabled": state.instant_block_enabled.load(Ordering::Relaxed),
             "instantBlockSourcesCount": state.instant_block_sources.read().len(),
@@ -997,6 +1059,8 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
                 "totalRecords": total_records,
                 "blocklistDomains": blk_cnt,
                 "whitelistDomains": wl_cnt,
+                "whitelistHitsRevision": state.whitelist_hits_revision.load(Ordering::Relaxed),
+                "blockObservationsRevision": state.block_observations_revision.load(Ordering::Relaxed),
                 "walMB": wal_mb,
                 "walBytes": wal_bytes
             },
@@ -1012,6 +1076,8 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "totalRecords": total_records,
             "blocklistDomains": blk_cnt,
             "whitelistDomains": wl_cnt,
+                "whitelistHitsRevision": state.whitelist_hits_revision.load(Ordering::Relaxed),
+                "blockObservationsRevision": state.block_observations_revision.load(Ordering::Relaxed),
             "walMB": wal_mb,
             "walBytes": wal_bytes
         },
@@ -1074,9 +1140,10 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "bogus": state.metrics.dnssec_bogus.load(Ordering::Relaxed),
             "insecure": state.metrics.dnssec_insecure.load(Ordering::Relaxed),
             "denialOfExistence": state.metrics.dnssec_denial_of_existence.load(Ordering::Relaxed),
-            "rootTrustAnchors": crate::dns::dnssec::TrustAnchorStore::global().count(),
-            "status": "ACTIVE_CRYPTOGRAPHIC_ENGINE",
-            "rfcStandard": "RFC 4034 / RFC 4035 / RFC 5155 / RFC 9276"
+            "rootTrustAnchors": state.dnssec_anchors.count(),
+            "status": if state.upstreams.trusted_validator_count() > 0 { "Trusted upstream AD" } else { "AD cleared" },
+            "trustedUpstreams": state.upstreams.trusted_validator_count(),
+            "rfcStandard": "RFC 4035 / RFC 6840"
         },
         "protocols": {
             "doh": state.metrics.doh_queries.load(Ordering::Relaxed),
@@ -1109,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn feed_cross_match_requires_published_totals_and_equal_counts() {
-        let mut config = Config::from_env();
+        let mut config = Config::for_test();
         config.db_path = ":memory:".to_string();
         let state = AppState::new(config);
         state.threat_bloom.write().insert("blocked.test");

@@ -47,6 +47,7 @@ pub fn parse_name_with_offset_opts(
     let mut name = String::with_capacity(64);
     let mut jumps = 0;
     let mut next_pos = None;
+    let mut terminated = false;
     let mut label_count = 0;
     let mut total_wire_len = 0;
 
@@ -57,6 +58,7 @@ pub fn parse_name_with_offset_opts(
         }
         let len = buf[pos] as usize;
         if len == 0 {
+            terminated = true;
             total_wire_len += 1;
             if total_wire_len > 255 {
                 return None;
@@ -164,8 +166,10 @@ pub fn parse_name_with_offset_opts(
         pos += len;
     }
 
-    let end_pos = next_pos.unwrap_or(pos);
-    Some((name, end_pos))
+    if !terminated {
+        return None;
+    }
+    Some((name, next_pos.unwrap_or(pos)))
 }
 
 /// Skips over a DNS name in the buffer starting at `pos` without allocating or decoding.
@@ -239,24 +243,73 @@ pub fn parse_dns_query_opts(buf: &[u8], allow_8bit: bool) -> Option<ParsedDnsQue
     })
 }
 
-/// Synthesizes an authoritative blocked DNS response (NXDOMAIN or NODATA) matching RFC 1035 + RFC 6891.
-/// Preserves Question and Additional Records (EDNS0 OPT RR) from the query buffer verbatim.
-pub fn build_blocked_response(query_buf: &[u8], is_nxdomain: bool) -> Vec<u8> {
-    if query_buf.len() < 12 {
-        return vec![0; 12];
+/// Copy one question as a self-contained wire name. Compression pointers in the
+/// incoming message cannot refer to bytes discarded while building a local reply.
+fn copy_reply_question(query: &[u8], output: &mut Vec<u8>) -> bool {
+    if query.get(4..6) != Some(&[0, 1]) {
+        return false;
     }
-    let mut resp = query_buf.to_vec();
-    let orig_flags = u16::from_be_bytes([query_buf[2], query_buf[3]]);
-    let rcode = if is_nxdomain { 0x0003 } else { 0x0000 };
-    // Preserve RD, CD, Opcode from original query while setting QR=1, AA=1, RA=1 and RCODE
-    let new_flags = (orig_flags & 0x7900) | 0x8180 | rcode;
-    resp[2..4].copy_from_slice(&new_flags.to_be_bytes());
+    let Some(end) = skip_dns_name(query, 12) else {
+        return false;
+    };
+    let Some(fields) = query.get(end..end + 4) else {
+        return false;
+    };
+    let start = output.len();
+    let mut at = 12;
+    let mut jumps = 0;
+    while let Some(&length) = query.get(at) {
+        if length & 0xc0 == 0xc0 {
+            let Some(&low) = query.get(at + 1) else { break };
+            jumps += 1;
+            if jumps > 16 {
+                break;
+            }
+            at = (usize::from(length & 0x3f) << 8) | usize::from(low);
+            continue;
+        }
+        let size = 1 + usize::from(length);
+        if length > 63 || output.len() - start + size > 255 {
+            break;
+        }
+        let Some(label) = query.get(at..at + size) else {
+            break;
+        };
+        output.extend_from_slice(label);
+        if length == 0 {
+            output.extend_from_slice(fields);
+            return true;
+        }
+        at += size;
+    }
+    output.truncate(start);
+    false
+}
 
-    // ANCOUNT = 0 (no answer records), NSCOUNT = 0 (no authority records)
-    resp[6..8].copy_from_slice(&0u16.to_be_bytes());
-    resp[8..10].copy_from_slice(&0u16.to_be_bytes());
-    // Leave QDCOUNT, ARCOUNT and all trailing bytes (including EDNS0 OPT RR) intact!
-    resp
+/// Build a local error or empty answer from the query's ID, opcode, RD, CD and question.
+pub fn build_blocked_response(query: &[u8], is_nxdomain: bool) -> Vec<u8> {
+    let mut response = vec![0; 12];
+    if let Some(id) = query.get(..2) {
+        response[..2].copy_from_slice(id);
+    }
+    let flags = query
+        .get(2..4)
+        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+    let local = 0x8080 | (flags & 0x7910) | if is_nxdomain { 3 } else { 0 };
+    response[2..4].copy_from_slice(&local.to_be_bytes());
+    if copy_reply_question(query, &mut response) {
+        response[5] = 1;
+    }
+    if has_edns(query) {
+        let end = response.len();
+        ede_append_new_opt(&mut response, &[]);
+        response[end + 3..end + 5]
+            .copy_from_slice(&(edns_udp_payload_size(query) as u16).to_be_bytes());
+        if dnssec_ok(query) {
+            response[end + 7] |= 0x80;
+        }
+    }
+    response
 }
 
 /// Builds an empty DNS response with the REFUSED response code.
@@ -289,10 +342,10 @@ pub fn build_sinkhole_response(query_buf: &[u8]) -> Vec<u8> {
     }
 
     let orig_flags = u16::from_be_bytes([query_buf[2], query_buf[3]]);
-    let new_flags = (orig_flags & 0x7900) | 0x8580; // QR=1, AA=1, RA=1, RCODE=0 (NOERROR)
+    let new_flags = (orig_flags & 0x7910) | 0x8480; // QR=1, AA=1, RA=1, RCODE=0 (NOERROR)
 
-    let is_a = q.qtype == 1;
-    let is_aaaa = q.qtype == 28;
+    let is_a = q.qclass == 1 && q.qtype == 1;
+    let is_aaaa = q.qclass == 1 && q.qtype == 28;
 
     let mut resp = Vec::with_capacity(query_buf.len() + 32);
     resp.extend_from_slice(&query_buf[0..2]); // TX_ID
@@ -307,8 +360,9 @@ pub fn build_sinkhole_response(query_buf: &[u8]) -> Vec<u8> {
     resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
     resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
 
-    // Question section verbatim
-    resp.extend_from_slice(&query_buf[12..q_end]);
+    if !copy_reply_question(query_buf, &mut resp) {
+        return build_blocked_response(query_buf, false);
+    }
 
     // Answer Record (pointer 0xC00C -> QNAME at offset 12)
     if is_a {
@@ -332,90 +386,19 @@ pub fn build_sinkhole_response(query_buf: &[u8]) -> Vec<u8> {
 
 /// Synthesizes a SERVFAIL (RCODE = 2) response preserving EDNS0 OPT RR.
 pub fn build_servfail_response(query_buf: &[u8]) -> Vec<u8> {
-    if query_buf.len() < 12 {
-        return vec![0; 12];
-    }
-    let mut resp = query_buf.to_vec();
-    let orig_flags = u16::from_be_bytes([query_buf[2], query_buf[3]]);
-    let new_flags = (orig_flags & 0x7900) | 0x8182; // QR=1, RA=1, RCODE=2
-    resp[2..4].copy_from_slice(&new_flags.to_be_bytes());
-    resp[6..8].copy_from_slice(&0u16.to_be_bytes());
-    resp[8..10].copy_from_slice(&0u16.to_be_bytes());
-    resp
+    let mut response = build_blocked_response(query_buf, false);
+    response[3] = (response[3] & 0xf0) | 2;
+    response
 }
 
-/// Builds an RFC 9462 Discovery of Designated Resolvers (DDR) SVCB / HTTPS response.
-/// Announces multi-protocol support for DoH (h2) and DoT (dot)
-/// on ports 443 & 853 with path /dns-query{?dns}.
-pub fn build_ddr_response(query_buf: &[u8]) -> Option<Vec<u8>> {
-    let parsed = parse_dns_query(query_buf)?;
-    let q = parsed.question?;
-    let q_clean = q.name.trim_end_matches('.').to_ascii_lowercase();
-    if q_clean != "_dns.resolver.arpa" {
-        return None;
-    }
-
-    if q.qtype != 64 && q.qtype != 65 && q.qtype != 255 {
-        return None;
-    }
-
-    let mut resp = Vec::with_capacity(query_buf.len() + 64);
-    resp.extend_from_slice(&query_buf[0..2]);
-    let orig_flags = u16::from_be_bytes([query_buf[2], query_buf[3]]);
-    let flags = (orig_flags & 0x0100) | 0x8580; // QR=1, AA=1, RA=1, NOERROR
-    resp.extend_from_slice(&flags.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
-    resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
-
-    let q_end = 12 + parsed.question_bytes_len;
-    if q_end > query_buf.len() {
-        return None;
-    }
-    resp.extend_from_slice(&query_buf[12..q_end]);
-
-    // Answer Record (pointer 0xC00C -> _dns.resolver.arpa)
-    resp.extend_from_slice(&[0xC0, 0x0C]);
-    let ans_type = if q.qtype == 65 { 65u16 } else { 64u16 };
-    resp.extend_from_slice(&ans_type.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes()); // Class IN
-    resp.extend_from_slice(&3600u32.to_be_bytes()); // TTL 3600s
-
-    // SvcBinding RDATA
-    let mut rdata = Vec::with_capacity(48);
-    rdata.extend_from_slice(&1u16.to_be_bytes()); // Priority = 1
-    rdata.push(0x00); // Target = "." (root / in-bailiwick)
-
-    // Key 1: ALPN (h2, dot)
-    rdata.extend_from_slice(&1u16.to_be_bytes());
-    let alpn_val = b"\x02h2\x03dot";
-    rdata.extend_from_slice(&(alpn_val.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(alpn_val);
-
-    // Key 3: Port (443)
-    rdata.extend_from_slice(&3u16.to_be_bytes());
-    rdata.extend_from_slice(&2u16.to_be_bytes());
-    rdata.extend_from_slice(&443u16.to_be_bytes());
-
-    // Key 7: dohpath ("/dns-query{?dns}")
-    rdata.extend_from_slice(&7u16.to_be_bytes());
-    let dohpath_val = b"/dns-query{?dns}";
-    rdata.extend_from_slice(&(dohpath_val.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(dohpath_val);
-
-    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    resp.extend_from_slice(&rdata);
-
-    Some(resp)
+/// A designation requires the operator's public target, port and trust policy.
+pub fn build_ddr_response(query: &[u8]) -> Option<Vec<u8>> {
+    let question = parse_dns_query(query)?.question?;
+    (question.name == "_dns.resolver.arpa" && matches!(question.qtype, 64 | 65 | 255))
+        .then(|| build_blocked_response(query, false))
 }
 
-/// Ensures that a DNS query buffer includes an EDNS0 OPT record (RFC 6891) with the
-/// DO (DNSSEC OK) bit set (RFC 3225).
-///
-/// If an OPT record already exists in the Additional section, its DO bit is set.
-/// If no OPT record is present, an 11-byte standard EDNS0 OPT RR (UDP size 1232, DO=1)
-/// is appended and the ARCOUNT header is incremented.
+/// Set the DO bit only when requested by the client.
 pub fn ensure_edns0_do_bit(query_buf: &[u8]) -> Vec<u8> {
     if query_buf.len() < 12 {
         return query_buf.to_vec();
@@ -766,6 +749,9 @@ pub fn append_ede_to_response(wire: &mut Vec<u8>, ede_code: u16, extra_text: &st
     if wire.len() < 12 {
         return;
     }
+    if wire.len() > usize::from(u16::MAX) - 17 - extra_text.len().min(256) {
+        return;
+    }
     let raw_text = extra_text.as_bytes();
     let text_bytes = if raw_text.len() > 256 {
         &raw_text[..256]
@@ -867,7 +853,7 @@ fn ede_append_new_opt(wire: &mut Vec<u8>, ede_option: &[u8]) {
     let rdlen = ede_option.len() as u16;
     wire.push(0x00); // NAME = root
     wire.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT (41)
-    wire.extend_from_slice(&4096u16.to_be_bytes()); // CLASS = UDP payload 4096
+    wire.extend_from_slice(&1232u16.to_be_bytes()); // Advertised local UDP payload size
     wire.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // TTL = ext-rcode=0, ver=0
     wire.extend_from_slice(&rdlen.to_be_bytes()); // RDLEN
     wire.extend_from_slice(ede_option);
@@ -927,25 +913,181 @@ fn edns_opt_offset(wire: &[u8]) -> Option<usize> {
     None
 }
 
+/// Maximum UDP response size accepted by this client and supported by this server.
+pub fn edns_udp_payload_size(wire: &[u8]) -> usize {
+    edns_opt_offset(wire).map_or(512, |i| {
+        usize::from(u16::from_be_bytes([wire[i + 2], wire[i + 3]])).clamp(512, 1232)
+    })
+}
+
+/// Replace hop-specific COOKIE options with equal-length EDNS padding. Keeping offsets
+/// stable preserves any subsequent compressed record names.
+pub(crate) fn clear_cookie_options(wire: &mut [u8]) {
+    let Some(i) = edns_opt_offset(wire) else {
+        return;
+    };
+    let mut pos = i + 10;
+    let end = pos + usize::from(u16::from_be_bytes([wire[i + 8], wire[i + 9]]));
+    if end > wire.len() {
+        return;
+    }
+    while pos + 4 <= end {
+        let next = pos + 4 + usize::from(u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]));
+        if next > end {
+            return;
+        }
+        if wire[pos..pos + 2] == COOKIE_OPTION_CODE.to_be_bytes() {
+            wire[pos..pos + 2].copy_from_slice(&12u16.to_be_bytes());
+            wire[pos + 4..next].fill(0);
+        }
+        pos = next;
+    }
+}
+
+/// Create a minimal BADCOOKIE (extended RCODE 23) reply. The caller adds the new cookie.
+pub(crate) fn cookie_error_response(query: &[u8], rcode: u8) -> Vec<u8> {
+    let mut response = query.get(..12).unwrap_or(&[0; 12]).to_vec();
+    response[2] = 0x80 | (response[2] & 1);
+    response[3] = 0x80 | (rcode & 0x0f);
+    response[4..12].fill(0);
+    if copy_reply_question(query, &mut response) {
+        response[5] = 1;
+    }
+    let start = response.len();
+    ede_append_new_opt(&mut response, &[]);
+    response[start + 5] = rcode >> 4;
+    response
+}
+
+pub(crate) fn dnssec_ok(wire: &[u8]) -> bool {
+    edns_opt_offset(wire).is_some_and(|i| wire[i + 6] & 0x80 != 0)
+}
+
 pub fn has_edns(wire: &[u8]) -> bool {
     edns_opt_offset(wire).is_some()
 }
 
-/// Returns whether a request can share ordinary IN recursive cache entries.
+/// Cache only ordinary recursive questions. Keep EDNS shape and AD requests
+/// separate because their wire replies can legitimately differ.
+pub(crate) fn recursive_cache_profile(
+    wire: &[u8],
+    question: &DnsQuestion,
+    flags: u16,
+) -> Option<u32> {
+    if wire.len() < 12
+        || question.qclass != 1
+        || !matches!(flags, 0x0100 | 0x0120)
+        || wire[4..10] != [0, 1, 0, 0, 0, 0]
+    {
+        return None;
+    }
+    let qend = skip_dns_name(wire, 12)? + 4;
+    let udp_size = match wire[10..12] {
+        [0, 0] if qend == wire.len() => 0,
+        [0, 1] => {
+            let opt = wire.get(qend..)?;
+            if opt.len() != 11 || opt[..3] != [0, 0, 41] || opt[5..] != [0; 6] {
+                return None;
+            }
+            let size = u16::from_be_bytes([opt[3], opt[4]]);
+            if !matches!(size, 512 | 1232 | 4096) {
+                return None;
+            }
+            u32::from(size)
+        }
+        _ => return None,
+    };
+    Some(udp_size | (u32::from(flags & 0x20) << 16))
+}
+
 pub fn can_share_recursive_cache(wire: &[u8], question: &DnsQuestion, flags: u16) -> bool {
-    if wire.len() < 12 || question.qclass != 1 || flags & 0x0110 != 0x0100
-        || wire[4..6] != [0, 1]
+    recursive_cache_profile(wire, question, flags).is_some()
+}
+
+/// Copy a single-question recursive request while removing hop-specific EDNS data.
+/// Substitute equal-sized padding so additional records can retain compression offsets.
+pub(crate) fn prepare_forwarded_query(query: &[u8]) -> Option<Vec<u8>> {
+    let header = query.get(..12)?;
+    if header[2] & 0xf8 != 0 || header[4..10] != [0, 1, 0, 0, 0, 0] {
+        return None;
+    }
+    let mut offset = skip_dns_name(query, 12)? + 4;
+    let mut opt_seen = false;
+    let mut wire = query.to_vec();
+    for _ in 0..u16::from_be_bytes([header[10], header[11]]) {
+        let end = skip_dns_name(query, offset)?;
+        let rr = query.get(end..end + 10)?;
+        let start = end + 10;
+        offset = start + usize::from(u16::from_be_bytes([rr[8], rr[9]]));
+        let rdata = query.get(start..offset)?;
+        if rr[..2] != [0, 41] {
+            continue;
+        }
+        if opt_seen {
+            return None;
+        }
+        opt_seen = true;
+        let mut at = 0;
+        while at < rdata.len() {
+            let option = rdata.get(at..at + 4)?;
+            let next = at + 4 + usize::from(u16::from_be_bytes([option[2], option[3]]));
+            rdata.get(at..next)?;
+            if matches!(
+                u16::from_be_bytes([option[0], option[1]]),
+                ECS_OPTION_CODE | COOKIE_OPTION_CODE
+            ) {
+                wire[start + at..start + at + 2].copy_from_slice(&12u16.to_be_bytes());
+                wire[start + at + 4..start + next].fill(0);
+            }
+            at = next;
+        }
+    }
+    (offset == query.len()).then_some(wire)
+}
+
+/// Correlate every upstream reply before accepting it, including probes and prefetch.
+pub(crate) fn response_matches_query(query: &[u8], reply: &[u8]) -> bool {
+    if query.len() < 12
+        || reply.len() < 12
+        || query[..2] != reply[..2]
+        || reply[2] & 0x80 == 0
+        || query[2] & 0x78 != reply[2] & 0x78
+        || query[4..6] != [0, 1]
+        || reply[4..6] != [0, 1]
     {
         return false;
     }
-    match wire[10..12] {
-        [0, 0] => true,
-        [0, 1] => edns_opt_offset(wire).is_some_and(|offset| {
-            wire[offset + 5] == 0 && wire[offset + 6] & 0x80 == 0
-                && wire[offset + 8..offset + 10] == [0, 0]
-        }),
-        _ => false,
+    let Some(q) = parse_dns_query(query).and_then(|p| p.question) else {
+        return false;
+    };
+    let Some(r) = parse_dns_query(reply).and_then(|p| p.question) else {
+        return false;
+    };
+    if q.name != r.name || q.qtype != r.qtype || q.qclass != r.qclass {
+        return false;
     }
+    let Some(mut offset) = skip_dns_name(reply, 12).map(|n| n + 4) else {
+        return false;
+    };
+    let count: usize = reply[6..12]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| usize::from(u16::from_be_bytes(bytes)))
+        .sum();
+    for _ in 0..count {
+        let Some(name_end) = skip_dns_name(reply, offset) else {
+            return false;
+        };
+        let Some(header) = reply.get(name_end..name_end + 10) else {
+            return false;
+        };
+        offset = name_end + 10 + usize::from(u16::from_be_bytes([header[8], header[9]]));
+        if offset > reply.len() {
+            return false;
+        }
+    }
+    offset == reply.len()
 }
 
 /// Appends Extended DNS Error (RFC 8914) to response wire ONLY if the client query included an EDNS0 OPT RR (RFC 6891 §6.1.1).
@@ -1016,13 +1158,13 @@ pub fn apply_dns0x20_randomization(wire: &[u8]) -> Vec<u8> {
 pub fn build_any_minimal_response(query_buf: &[u8]) -> Option<Vec<u8>> {
     let parsed = parse_dns_query(query_buf)?;
     let q = parsed.question.as_ref()?;
-    if q.qtype != 255 {
+    if q.qtype != 255 || q.qclass != 1 {
         return None;
     }
     let mut resp = Vec::with_capacity(query_buf.len() + 32);
     resp.extend_from_slice(&query_buf[0..2]);
     let orig_flags = u16::from_be_bytes([query_buf[2], query_buf[3]]);
-    let flags = (orig_flags & 0x0100) | 0x8180; // QR=1, RD=copy, RA=1, NOERROR
+    let flags = (orig_flags & 0x0110) | 0x8080; // QR=1, RD=copy, RA=1, NOERROR
     resp.extend_from_slice(&flags.to_be_bytes());
     resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
     resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
@@ -1032,7 +1174,9 @@ pub fn build_any_minimal_response(query_buf: &[u8]) -> Option<Vec<u8>> {
     if q_end > query_buf.len() {
         return None;
     }
-    resp.extend_from_slice(&query_buf[12..q_end]);
+    if !copy_reply_question(query_buf, &mut resp) {
+        return None;
+    }
     resp.extend_from_slice(&[0xC0, 0x0C]); // Pointer to QNAME at offset 12
     resp.extend_from_slice(&13u16.to_be_bytes()); // TYPE = HINFO (13)
     resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS = IN
@@ -1053,64 +1197,31 @@ pub fn truncate_response_properly(wire: &[u8], max_bytes: usize) -> Vec<u8> {
         return wire.to_vec();
     }
 
-    let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
-    let ancount = u16::from_be_bytes([wire[6], wire[7]]) as usize;
-
-    let mut pos = 12;
-    // Skip Question section
-    for _ in 0..qdcount {
-        pos = match skip_dns_name(wire, pos) {
-            Some(p) => p + 4,
-            None => {
-                let mut fallback = wire[..12.min(wire.len())].to_vec();
-                if fallback.len() >= 3 {
-                    fallback[2] |= 0x02;
-                }
-                return fallback;
-            }
-        };
-        if pos > wire.len() {
-            let mut fallback = wire[..12.min(wire.len())].to_vec();
-            if fallback.len() >= 3 {
-                fallback[2] |= 0x02;
-            }
-            return fallback;
-        }
-    }
-    let q_end = pos;
-
-    let mut out = Vec::with_capacity(max_bytes);
-    out.extend_from_slice(&wire[..q_end]);
-    // Set TC bit (bit 9 of 16-bit flags -> byte 2 bit 1: 0x02)
+    // Truncate at an RRset boundary. Returning the question with TC is enough
+    // to retry over TCP and cannot leave a partial RRset or dangling authority.
+    let mut out = wire[..12].to_vec();
     out[2] |= 0x02;
-    out[6..8].copy_from_slice(&0u16.to_be_bytes()); // Reset ANCOUNT
-    out[8..10].copy_from_slice(&0u16.to_be_bytes()); // Reset NSCOUNT
-    out[10..12].copy_from_slice(&0u16.to_be_bytes()); // Reset ARCOUNT
-
-    let mut included_ancount = 0u16;
-    for _ in 0..ancount {
-        let name_end = match skip_dns_name(wire, pos) {
-            Some(p) => p,
-            None => break,
-        };
-        if name_end + 10 > wire.len() {
-            break;
-        }
-        let rdlen = u16::from_be_bytes([wire[name_end + 8], wire[name_end + 9]]) as usize;
-        let rr_end = name_end + 10 + rdlen;
-        if rr_end > wire.len() {
-            break;
-        }
-        let rr_len = rr_end - pos;
-        if out.len() + rr_len <= max_bytes {
-            out.extend_from_slice(&wire[pos..rr_end]);
-            included_ancount += 1;
-            pos = rr_end;
-        } else {
-            break;
+    out[4..12].fill(0);
+    if wire[4..6] == [0, 1]
+        && let Some(end) = skip_dns_name(wire, 12).and_then(|end| end.checked_add(4))
+        && end <= wire.len()
+        && end <= max_bytes
+    {
+        out[5] = 1;
+        out.extend_from_slice(&wire[12..end]);
+    }
+    if let Some(opt) = edns_opt_offset(wire)
+        && out.len() + 11 <= max_bytes
+    {
+        let start = out.len();
+        ede_append_new_opt(&mut out, &[]);
+        out[start + 5..start + 9].copy_from_slice(&wire[opt + 4..opt + 8]);
+        if let Some((client, Some(server))) = parse_dns_cookie(wire)
+            && out.len() + 4 + client.len() + server.len() <= max_bytes
+        {
+            append_cookie_to_response(&mut out, &client, &server);
         }
     }
-    out[6..8].copy_from_slice(&included_ancount.to_be_bytes());
     out
 }
 
@@ -1281,72 +1392,44 @@ pub const COOKIE_OPTION_CODE: u16 = 10;
 /// Parses client and optional server cookies from an EDNS0 OPT RR in a DNS query wire packet.
 /// Returns (client_cookie_8_bytes, Option<server_cookie_8_to_32_bytes>) if COOKIE option is present.
 pub fn parse_dns_cookie(wire: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    if wire.len() < 12 {
-        return None;
+    let cookie = checked_dns_cookie(wire).ok()??;
+    Some((
+        cookie[..8].to_vec(),
+        cookie
+            .get(8..)
+            .filter(|v| !v.is_empty())
+            .map(<[u8]>::to_vec),
+    ))
+}
+
+pub(crate) fn edns_option(wire: &[u8], code: u16) -> Result<Option<&[u8]>, &'static str> {
+    let Some(opt) = edns_opt_offset(wire) else {
+        return Ok(None);
+    };
+    let rdlen = usize::from(u16::from_be_bytes([wire[opt + 8], wire[opt + 9]]));
+    let mut options = wire
+        .get(opt + 10..opt + 10 + rdlen)
+        .ok_or("invalid OPT record length")?;
+    while !options.is_empty() {
+        let header = options.get(..4).ok_or("incomplete EDNS option")?;
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let data = options
+            .get(4..4 + length)
+            .ok_or("invalid EDNS option length")?;
+        if u16::from_be_bytes([header[0], header[1]]) == code {
+            return Ok(Some(data));
+        }
+        options = &options[4 + length..];
     }
+    Ok(None)
+}
 
-    let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
-    let ancount = u16::from_be_bytes([wire[6], wire[7]]) as usize;
-    let nscount = u16::from_be_bytes([wire[8], wire[9]]) as usize;
-    let arcount = u16::from_be_bytes([wire[10], wire[11]]) as usize;
-
-    let mut pos = 12;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(wire, pos)? + 4;
-        if pos > wire.len() {
-            return None;
-        }
+pub(crate) fn checked_dns_cookie(wire: &[u8]) -> Result<Option<&[u8]>, &'static str> {
+    let cookie = edns_option(wire, COOKIE_OPTION_CODE)?;
+    if cookie.is_some_and(|v| !matches!(v.len(), 8 | 16..=40)) {
+        return Err("invalid DNS COOKIE length");
     }
-    for _ in 0..(ancount + nscount) {
-        pos = skip_dns_name(wire, pos)?;
-        if pos + 10 > wire.len() {
-            return None;
-        }
-        let rdlen = u16::from_be_bytes([wire[pos + 8], wire[pos + 9]]) as usize;
-        pos += 10 + rdlen;
-        if pos > wire.len() {
-            return None;
-        }
-    }
-
-    for _ in 0..arcount {
-        if pos >= wire.len() {
-            break;
-        }
-        let name_end = skip_dns_name(wire, pos)?;
-        if name_end + 10 > wire.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([wire[name_end], wire[name_end + 1]]);
-        let rdlen = u16::from_be_bytes([wire[name_end + 8], wire[name_end + 9]]) as usize;
-        let rdata_start = name_end + 10;
-        let rdata_end = rdata_start + rdlen;
-
-        if rtype == 41 && rdata_end <= wire.len() {
-            let mut opt_pos = rdata_start;
-            while opt_pos + 4 <= rdata_end {
-                let opt_code = u16::from_be_bytes([wire[opt_pos], wire[opt_pos + 1]]);
-                let opt_len = u16::from_be_bytes([wire[opt_pos + 2], wire[opt_pos + 3]]) as usize;
-                let opt_data_end = opt_pos + 4 + opt_len;
-                if opt_data_end > rdata_end {
-                    break;
-                }
-
-                if opt_code == COOKIE_OPTION_CODE && opt_len >= 8 {
-                    let client_cookie = wire[opt_pos + 4..opt_pos + 12].to_vec();
-                    let server_cookie = if opt_len >= 16 {
-                        Some(wire[opt_pos + 12..opt_data_end].to_vec())
-                    } else {
-                        None
-                    };
-                    return Some((client_cookie, server_cookie));
-                }
-                opt_pos = opt_data_end;
-            }
-        }
-        pos = rdata_end;
-    }
-    None
+    Ok(cookie)
 }
 
 /// Generates an RFC 7873 / RFC 8162 standard 16-byte server cookie:
@@ -1539,9 +1622,8 @@ mod tests {
             0xAB, 0xCD, // TXID
             0x01, 0x00, // RD=1
             0x00, 0x01, // QDCOUNT=1
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x08, b'f', b'a', b'c', b'e', b'b', b'o', b'o', b'k', 0x03, b'c', b'o', b'm', 0x00,
-            0x00, 0x01, // A
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, b'f', b'a', b'c', b'e', b'b', b'o', b'o',
+            b'k', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, // A
             0x00, 0x01, // IN
         ];
 
@@ -1562,6 +1644,23 @@ mod tests {
         assert_eq!(u16::from_be_bytes([sinkhole_aaaa[6], sinkhole_aaaa[7]]), 1); // ANCOUNT = 1
         let aaaa_len = sinkhole_aaaa.len();
         assert_eq!(&sinkhole_aaaa[aaaa_len - 16..aaaa_len], &[0u8; 16]); // ::
+    }
+
+    #[test]
+    fn synthetic_answers_preserve_question_octets_and_detach_compression() {
+        let name = [4, b' ', b'A', 0xff, b' ', 0];
+        let mut plain = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        plain.extend_from_slice(&name);
+        plain.extend_from_slice(&[0, 1, 0, 1]);
+        let mut compressed = plain[..12].to_vec();
+        compressed.extend_from_slice(&[0xc0, 18, 0, 1, 0, 1]);
+        compressed.extend_from_slice(&name);
+        for input in [plain.as_slice(), compressed.as_slice()] {
+            let refused = build_refused_response(input);
+            assert_eq!(refused[12..], plain[12..]);
+            let sink = build_sinkhole_response(input);
+            assert_eq!(sink[12..plain.len()], plain[12..]);
+        }
     }
 
     #[test]
@@ -1590,7 +1689,10 @@ mod tests {
         assert_eq!(resp[3] & 0x0F, 3); // NXDOMAIN
         assert_eq!(resp[6..8], [0x00, 0x00]); // ANCOUNT = 0
         assert_eq!(resp[10..12], [0x00, 0x01]); // ARCOUNT preserved = 1!
-        assert_eq!(&resp[resp.len() - 11..], &query[query.len() - 11..]); // OPT RR preserved!
+        let opt = &resp[resp.len() - 11..];
+        assert_eq!(&opt[..3], &[0, 0, 41]);
+        assert_eq!(u16::from_be_bytes([opt[3], opt[4]]), 1232);
+        assert_eq!(&opt[5..], &[0; 6]);
     }
 
     #[test]
@@ -1876,8 +1978,8 @@ mod tests {
         let resp = build_ddr_response(&pkt).expect("DDR response generated");
         assert_eq!(&resp[0..2], &[0xAB, 0xCD]);
         assert_eq!(resp[3] & 0x0F, 0); // NOERROR
-        assert_eq!(resp[6..8], [0x00, 0x01]); // ANCOUNT = 1
-        assert!(resp.len() > pkt.len());
+        assert_eq!(resp[6..8], [0, 0]); // No operator-supplied designation
+        assert_eq!(resp.len(), pkt.len());
     }
 }
 
@@ -1941,50 +2043,56 @@ pub fn extract_a_records(buf: &[u8]) -> Vec<std::net::IpAddr> {
     ips
 }
 
-/// Extracts the minimum TTL from all answer records. Used by the TTL Manipulation Guard.
-/// Returns None if no answer records found.
-pub fn extract_min_ttl(buf: &[u8]) -> Option<u32> {
-    if buf.len() < 12 {
-        return None;
-    }
-    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-    if ancount == 0 {
-        return None;
-    }
+/// Minimum answer TTL. Truncated or malformed records cannot contribute a cache lifetime.
+pub fn extract_min_ttl(wire: &[u8]) -> Option<u32> {
+    let count = u16::from_be_bytes(wire.get(6..8)?.try_into().ok()?);
+    min_record_ttl(wire, usize::from(count))
+}
 
+fn min_record_ttl(wire: &[u8], count: usize) -> Option<u32> {
+    let questions = u16::from_be_bytes(wire.get(4..6)?.try_into().ok()?);
     let mut pos = 12;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(buf, pos)?;
-        pos += 4;
-        if pos > buf.len() {
-            return None;
+    for _ in 0..questions {
+        pos = skip_dns_name(wire, pos)? + 4;
+    }
+    let mut minimum = None;
+    for _ in 0..count {
+        let start = skip_dns_name(wire, pos)?;
+        let header = wire.get(start..start + 10)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let length = u16::from_be_bytes([header[8], header[9]]) as usize;
+        pos = start + 10 + length;
+        wire.get(..pos)?;
+        if kind != 41 {
+            let ttl = u32::from_be_bytes(header[4..8].try_into().ok()?);
+            minimum = Some(minimum.map_or(ttl, |old: u32| old.min(ttl)));
         }
     }
+    minimum
+}
 
-    let mut min_ttl: Option<u32> = None;
-    for _ in 0..ancount {
-        if pos >= buf.len() {
-            break;
-        }
-        pos = match skip_dns_name(buf, pos) {
-            Some(p) => p,
-            None => break,
-        };
-        if pos + 10 > buf.len() {
-            break;
-        }
-        let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
-        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
-        pos += 10 + rdlen;
-        min_ttl = Some(min_ttl.map(|m: u32| m.min(ttl)).unwrap_or(ttl));
+/// Freshness for a whole message, including negative replies with an authority SOA.
+pub fn response_cache_ttl(wire: &[u8]) -> Option<u32> {
+    let header = wire.get(..12)?;
+    if header[2] & 0x82 != 0x80 || !matches!(header[3] & 15, 0 | 3) {
+        return None;
     }
-    min_ttl
+    let count = header[6..12]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| usize::from(u16::from_be_bytes(bytes)))
+        .sum();
+    let ttl = min_record_ttl(wire, count)?;
+    if header[3] & 15 == 3 || header[6..8] == [0, 0] {
+        return Some(ttl.min(extract_soa_minimum_ttl(wire)?));
+    }
+    Some(ttl)
 }
 
 /// RFC 2308: Extract the SOA MINIMUM TTL from the Authority section of an NXDOMAIN/NODATA response.
 /// Used for dynamic negative caching TTL instead of a hardcoded fallback.
-/// Returns a TTL clamped to [5, 3600], or None if no SOA record is found.
+/// Returns the smaller of the SOA TTL and MINIMUM, or None without a SOA.
 pub fn extract_soa_minimum_ttl(wire: &[u8]) -> Option<u32> {
     if wire.len() < 12 {
         return None;
@@ -2046,7 +2154,8 @@ pub fn extract_soa_minimum_ttl(wire: &[u8]) -> Option<u32> {
                     wire[minimum_offset + 2],
                     wire[minimum_offset + 3],
                 ]);
-                return Some(minimum.clamp(5, 3600));
+                let soa_ttl = u32::from_be_bytes(wire[name_end + 4..name_end + 8].try_into().ok()?);
+                return Some(minimum.min(soa_ttl));
             }
         }
         pos = rdata_start + rdlen;
@@ -2055,38 +2164,6 @@ pub fn extract_soa_minimum_ttl(wire: &[u8]) -> Option<u32> {
         }
     }
     None
-}
-
-/// Extracts the TTL from the first answer record. Used by SmartTTL learner.
-pub fn extract_answer_ttl(buf: &[u8]) -> Option<u32> {
-    if buf.len() < 12 {
-        return None;
-    }
-    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-    if ancount == 0 {
-        return None;
-    }
-
-    let mut pos = 12;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(buf, pos)?;
-        pos += 4;
-        if pos > buf.len() {
-            return None;
-        }
-    }
-    // Skip name of first answer
-    pos = skip_dns_name(buf, pos)?;
-    if pos + 8 > buf.len() {
-        return None;
-    }
-    Some(u32::from_be_bytes([
-        buf[pos + 4],
-        buf[pos + 5],
-        buf[pos + 6],
-        buf[pos + 7],
-    ]))
 }
 
 /// Splits a domain name on unescaped dots (RFC 1035 §5.1), preserving escaped dots (`\.`).
@@ -2170,30 +2247,39 @@ pub fn unescape_label_to_bytes(label: &str) -> Vec<u8> {
 
 /// Builds a standard recursive DNS query wire packet for a domain and qtype.
 pub fn build_query_wire(domain: &str, qtype: u16) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
-    // Transaction ID
-    buf.extend_from_slice(&[0x12, 0x34]);
-    // Flags: RD=1 (recursion desired), standard query (0x0100)
-    buf.extend_from_slice(&[0x01, 0x00]);
-    // QDCOUNT: 1
-    buf.extend_from_slice(&[0x00, 0x01]);
-    // ANCOUNT: 0, NSCOUNT: 0, ARCOUNT: 0
-    buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    // Question: domain labels
-    for part in split_domain_labels(domain) {
-        if !part.is_empty() {
-            let raw = unescape_label_to_bytes(&part);
-            if !raw.is_empty() && raw.len() <= 63 {
-                buf.push(raw.len() as u8);
-                buf.extend_from_slice(&raw);
-            }
-        }
+    try_build_query_wire(domain, qtype).unwrap_or_default()
+}
+
+/// Build only representable DNS names. Never resolve a different name by dropping a label.
+pub fn try_build_query_wire(domain: &str, qtype: u16) -> Option<Vec<u8>> {
+    let domain = domain.trim();
+    if domain.is_empty() || domain.len() > 1020 {
+        return None;
     }
-    buf.push(0x00); // root label
-    // QTYPE & QCLASS: IN (1)
-    buf.extend_from_slice(&qtype.to_be_bytes());
-    buf.extend_from_slice(&[0x00, 0x01]);
-    buf
+    let labels = split_domain_labels(domain);
+    let joined = labels.join(".");
+    if domain != "." && domain != joined && domain.strip_suffix('.') != Some(&joined) {
+        return None;
+    }
+    let mut wire = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in labels {
+        if label.bytes().rev().take_while(|&b| b == 92).count() % 2 != 0 {
+            return None;
+        }
+        let octets = unescape_label_to_bytes(&label);
+        if !(1..=63).contains(&octets.len()) {
+            return None;
+        }
+        wire.push(octets.len() as u8);
+        wire.extend_from_slice(&octets);
+    }
+    wire.push(0);
+    if wire.len() - 12 > 255 {
+        return None;
+    }
+    wire.extend_from_slice(&qtype.to_be_bytes());
+    wire.extend_from_slice(&1u16.to_be_bytes());
+    Some(wire)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2518,6 +2604,43 @@ mod extra_tests {
     }
 
     #[test]
+    fn whole_message_ttl_covers_each_section_and_respects_zero() {
+        let mut wire = build_query_wire("sample.example", 1);
+        wire[2] = 0x81;
+        wire[3] = 0x80;
+        wire[7] = 2;
+        for ttl in [300u32, 0] {
+            wire.extend_from_slice(&[192, 12, 0, 1, 0, 1]);
+            wire.extend_from_slice(&ttl.to_be_bytes());
+            wire.extend_from_slice(&[0, 4, 8, 8, 8, 8]);
+        }
+        assert_eq!(response_cache_ttl(&wire), Some(0));
+        crate::dns::cache::DnsCache::decrement_response_ttl(&mut wire, 1);
+        assert_eq!(extract_min_ttl(&wire), Some(0));
+        wire[7] = 1;
+        wire[11] = 1;
+        assert_eq!(response_cache_ttl(&wire), Some(0));
+        wire[2] |= 2;
+        assert_eq!(response_cache_ttl(&wire), None);
+    }
+
+    #[test]
+    fn outbound_query_keeps_edns_layout_and_removes_client_identifiers() {
+        let mut query = ensure_edns0_do_bit(&build_query_wire("example.org", 1));
+        let end = query.len();
+        query[end - 2..].copy_from_slice(&24u16.to_be_bytes());
+        query.extend_from_slice(&[0, 8, 0, 8, 0, 1, 32, 0, 192, 0, 2, 1]);
+        query.extend_from_slice(&[0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let forwarded = prepare_forwarded_query(&query).unwrap();
+        assert_eq!(forwarded.len(), query.len());
+        assert!(dnssec_ok(&forwarded));
+        for option in forwarded[end..].as_chunks::<12>().0 {
+            assert_eq!(option[..4], [0, 12, 0, 8]);
+            assert_eq!(option[4..], [0; 8]);
+        }
+    }
+
+    #[test]
     fn checker_disabled_and_dnssec_ok_requests_bypass_ordinary_cache() {
         let regular = build_query_wire("example.com", 1);
         let can_share = |wire: &[u8]| {
@@ -2575,6 +2698,12 @@ mod extra_tests {
 
         // Verified with native IPv4 address (192.0.2.42)
         let native_v4: std::net::IpAddr = "192.0.2.42".parse().unwrap();
-        assert!(verify_server_cookie(secret, native_v4, &client_cookie, &server_cookie, now));
+        assert!(verify_server_cookie(
+            secret,
+            native_v4,
+            &client_cookie,
+            &server_cookie,
+            now
+        ));
     }
 }

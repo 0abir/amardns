@@ -1,6 +1,6 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,19 +39,12 @@ impl ScheduleRule {
 
     /// Returns true if the domain matches this rule's pattern (exact or suffix wildcard).
     pub fn matches_domain(&self, domain: &str) -> bool {
-        let pat = self
-            .domain_pattern
-            .trim_start_matches('*')
-            .trim_start_matches('.');
-        let clean = domain.trim_end_matches('.').to_ascii_lowercase();
-        let pat_lower = pat.to_ascii_lowercase();
-        clean == pat_lower || clean.ends_with(&format!(".{}", pat_lower))
+        crate::state::domain_matches_pattern(&self.domain_pattern, domain)
     }
 }
 
 pub struct ScheduleStore {
     rules: RwLock<Vec<ScheduleRule>>,
-    next_id: AtomicU64,
     #[allow(dead_code)]
     pub schedule_blocks: AtomicU64,
 }
@@ -60,48 +53,59 @@ const MAX_SCHEDULE_RULES: usize = 500;
 
 impl ScheduleStore {
     pub fn new() -> Self {
+        Self::from_rules(Vec::new())
+    }
+
+    pub fn from_rules(rules: Vec<ScheduleRule>) -> Self {
         Self {
-            rules: RwLock::new(Vec::new()),
-            next_id: AtomicU64::new(1),
+            rules: RwLock::new(rules),
             schedule_blocks: AtomicU64::new(0),
         }
     }
 
     pub fn add_rule(
         &self,
-        domain_pattern: String,
-        start_hour: u8,
-        end_hour: u8,
-        tz_offset_hours: i8,
-        reason: String,
-    ) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let rule = ScheduleRule {
-            id,
-            domain_pattern,
-            start_hour: start_hour % 24,
-            end_hour: end_hour % 24,
-            tz_offset_hours,
-            reason,
-            created_at: now,
-        };
+        rule: ScheduleRule,
+        wal: &crate::storage::wal::WalStorage,
+    ) -> std::io::Result<()> {
         let mut rules = self.rules.write();
-        if rules.len() >= MAX_SCHEDULE_RULES {
-            rules.remove(0);
+        if let Some(old) = rules.iter().find(|old| old.id == rule.id) {
+            if old.domain_pattern == rule.domain_pattern
+                && old.start_hour == rule.start_hour
+                && old.end_hour == rule.end_hour
+                && old.tz_offset_hours == rule.tz_offset_hours
+                && old.reason == rule.reason
+            {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Schedule id conflict",
+            ));
         }
+        if rules.len() >= MAX_SCHEDULE_RULES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::QuotaExceeded,
+                "Schedule rule limit reached",
+            ));
+        }
+        wal.add_schedule(&rule)?;
         rules.push(rule);
-        id
+        Ok(())
     }
 
-    pub fn remove_rule(&self, id: u64) -> bool {
+    pub fn remove_rule(
+        &self,
+        id: u64,
+        wal: &crate::storage::wal::WalStorage,
+    ) -> std::io::Result<bool> {
         let mut rules = self.rules.write();
-        let before = rules.len();
-        rules.retain(|r| r.id != id);
-        rules.len() < before
+        let Some(position) = rules.iter().position(|r| r.id == id) else {
+            return Ok(false);
+        };
+        wal.remove_schedule(id)?;
+        rules.remove(position);
+        Ok(true)
     }
 
     /// Returns true if the domain is currently blocked by any active schedule rule.

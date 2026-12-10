@@ -212,7 +212,8 @@ fn get_command_list() -> Vec<ConsoleCommandInfo> {
         ConsoleCommandInfo {
             name: "dnssec".into(),
             syntax: "dnssec <test <domain> | status>".into(),
-            description: "Inspect IANA root trust anchors and validate DNSSEC chains".into(),
+            description: "Inspect authenticated DNSSEC results through the configured resolver"
+                .into(),
             category: "Security".into(),
         },
         ConsoleCommandInfo {
@@ -354,9 +355,7 @@ fn get_command_list() -> Vec<ConsoleCommandInfo> {
         ConsoleCommandInfo {
             name: "rm".into(),
             syntax: "rm <file>".into(),
-            description:
-                "Remove on-disk software binary (watchdog auto-recovers if /amardns is targeted)"
-                    .into(),
+            description: "Remove an on-disk backup or version archive".into(),
             category: "System".into(),
         },
         ConsoleCommandInfo {
@@ -374,11 +373,14 @@ pub async fn execute_command(state: &Arc<AppState>, input: &str) -> (String, Str
         return (String::new(), "ok".into());
     }
 
+    if trimmed.len() > 4096 {
+        return ("Console command exceeds 4 KiB".into(), "error".into());
+    }
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     let cmd = parts[0].to_lowercase();
     let args = &parts[1..];
 
-    match cmd.as_str() {
+    let result = match cmd.as_str() {
         "help" | "?" => (cmd_help(args), "ok".into()),
         "motd" | "banner" => (cmd_banner(state), "ok".into()),
         "version" | "build" => (cmd_version(), "ok".into()),
@@ -419,7 +421,54 @@ pub async fn execute_command(state: &Arc<AppState>, input: &str) -> (String, Str
             ),
             "error".into(),
         ),
+    };
+    if result.1 != "ok" || args.is_empty() || args[0].eq_ignore_ascii_case("list") {
+        return result;
     }
+    let post = reqwest::Method::POST;
+    let delete = reqwest::Method::DELETE;
+    let (method, path, body) = match cmd.as_str() {
+        "block" => (
+            post,
+            "/api/blocklist",
+            serde_json::json!({"domain": args[0], "reason": args.get(1).filter(|v| v.eq_ignore_ascii_case("--reason")).map(|_| args[2..].join(" "))}),
+        ),
+        "unblock" => (
+            delete,
+            "/api/blocklist",
+            serde_json::json!({"domain": args[0]}),
+        ),
+        "whitelist" => (
+            post,
+            "/api/whitelist",
+            serde_json::json!({"domain": args[0]}),
+        ),
+        "unwhitelist" => (
+            delete,
+            "/api/whitelist",
+            serde_json::json!({"domain": args[0]}),
+        ),
+        "mode" => (
+            post,
+            "/api/settings/dns-mode",
+            serde_json::json!({"mode": args[0].to_lowercase()}),
+        ),
+        "block-mode" => (
+            post,
+            "/api/settings/blocking",
+            serde_json::json!({"enabled": matches!(args[0].to_lowercase().as_str(), "on" | "enable" | "1")}),
+        ),
+        _ => return result,
+    };
+    if let Err(error) =
+        super::broadcast_peer_sync(&HeaderMap::new(), &state.config, method, path, Some(body)).await
+    {
+        return (
+            format!("{}. Local change applied. {error}", result.0),
+            "error".into(),
+        );
+    }
+    result
 }
 
 async fn cmd_update(args: &[&str]) -> (String, String) {
@@ -433,24 +482,38 @@ async fn cmd_update(args: &[&str]) -> (String, String) {
                 .build()
             {
                 Ok(client) => client,
-                Err(error) => return (format!("Failed to build HTTP client: {error}"), "error".into()),
+                Err(error) => {
+                    return (
+                        format!("Failed to build HTTP client: {error}"),
+                        "error".into(),
+                    );
+                }
             };
-            match crate::server::api::system::fetch_release_metadata(&client, "/releases/latest").await {
+            match crate::server::api::system::fetch_release_metadata(&client, "/releases/latest")
+                .await
+            {
                 Ok(release) => {
                     let tag = release["tag_name"].as_str().unwrap_or("unknown");
                     let current = env!("CARGO_PKG_VERSION");
-                    let active = std::path::Path::new("/amardns").exists();
-                    let backup = std::path::Path::new("/amardns.bak").exists();
-                    let status = if tag.trim_start_matches('v') == current {
+                    let active = super::system::active_software();
+                    let backup = super::system::backup_software();
+                    let status = if !super::system::release_update_available(&release) {
                         "AmarDNS is up to date."
                     } else {
                         "A newer release is available."
                     };
-                    (format!(
-                        "Current compiled version: v{current}\nLatest release: {tag}\nRunning software (/amardns): {}\nFallback backup (/amardns.bak): {}\nStatus: {status}\n",
-                        if active { "PRESENT" } else { "ABSENT" },
-                        if backup { "READY" } else { "NONE" }
-                    ), "ok".into())
+                    (
+                        format!(
+                            "Current compiled version: v{current}\nLatest release: {tag}\nRunning software: {}\nFallback backup: {}\nStatus: {status}\n",
+                            active.display(),
+                            if backup.is_file() {
+                                backup.display().to_string()
+                            } else {
+                                "NONE".into()
+                            }
+                        ),
+                        "ok".into(),
+                    )
                 }
                 Err(error) => (error, "error".into()),
             }
@@ -537,15 +600,19 @@ async fn cmd_software(args: &[&str]) -> (String, String) {
                 ));
             }
 
-            let has_backup = std::path::Path::new("/amardns.bak").exists();
+            let backup = super::system::backup_software();
+            let has_backup = backup.is_file();
             let backup_status = if has_backup {
-                "READY (/amardns.bak present)"
+                backup.display().to_string()
             } else {
-                "NONE (Run update or copy to /amardns.bak)"
+                "NONE".to_owned()
             };
 
             out.push('\n');
-            out.push_str("  Active Running Target : /amardns\n");
+            out.push_str(&format!(
+                "  Active Running Target : {}\n",
+                super::system::active_software().display()
+            ));
             out.push_str(&format!("  Fallback Status       : {}\n", backup_status));
             out.push_str(&format!("  Total Binaries Found  : {}\n\n", binaries.len()));
             out.push_str("  Available Operations:\n");
@@ -553,7 +620,7 @@ async fn cmd_software(args: &[&str]) -> (String, String) {
             out.push_str(
                 "    software remove <file>     Delete binary or archive (alias: rm <file>)\n",
             );
-            out.push_str("    software fallback          Restore /amardns.bak as /amardns & archive active\n");
+            out.push_str("    software fallback          Restore a signed backup and archive the running signed build\n");
             out.push_str("    software prune             Purge all archived /amardns-* binaries\n");
             out.push_str(
                 "    update apply               Download and install latest GitHub release\n",
@@ -595,7 +662,7 @@ async fn cmd_software(args: &[&str]) -> (String, String) {
 async fn cmd_rm(args: &[&str]) -> (String, String) {
     if args.is_empty() {
         return (
-            "Syntax: rm <file_name_or_path> (e.g. rm amardns.bak, rm /amardns)\n".into(),
+            "Syntax: rm <file_name_or_path> (e.g. rm amardns.bak)\n".into(),
             "error".into(),
         );
     }
@@ -610,6 +677,10 @@ async fn cmd_rm(args: &[&str]) -> (String, String) {
 }
 
 async fn cmd_reboot(state: &Arc<AppState>, _args: &[&str]) -> (String, String) {
+    let operation = match super::system::process_change() {
+        Ok(guard) => guard,
+        Err(e) => return (e, "error".into()),
+    };
     tracing::info!("[system] Manual reboot command received from interactive console.");
     state.log_action("system_reboot", "admin_console");
 
@@ -617,34 +688,11 @@ async fn cmd_reboot(state: &Arc<AppState>, _args: &[&str]) -> (String, String) {
     state.flush_all_caches().await;
 
     // 2. Compact WAL to ensure clean on-disk persistence
-    state.wal.compact();
+    if let Err(error) = state.wal.compact() {
+        return (format!("WAL compaction failed: {error}"), "error".into());
+    }
 
-    // 3. Spawn background reboot after brief delay to allow HTTP response to reach client
-    let state_c = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        // Signal graceful shutdown
-        let _ = state_c.shutdown_tx.send(true);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        #[cfg(unix)]
-        {
-            if let Ok(current_exe) = std::env::current_exe() {
-                use std::os::unix::process::CommandExt;
-                tracing::info!("[system] Executing in-place restart via execve: {:?}", current_exe);
-                let _ = std::process::Command::new(current_exe)
-                    .args(std::env::args().skip(1))
-                    .envs(std::env::vars())
-                    .env("AMARDNS_EXEC_GUARD", "1")
-                    .exec();
-            }
-        }
-        // If execve is unsupported or inside container, exit cleanly with 0
-        // Fly.io init supervisor will immediately restart container with fresh state
-        tracing::info!("[system] Exiting cleanly (code 0) to trigger supervisor container restart...");
-        std::process::exit(0);
-    });
+    crate::factory_reset::restart_after_response(operation);
 
     (
         "── [ System Reboot Triggered ] ──────────────────────────────────────────\n\n  • In-memory caches: Flushed (AeroCache, negative filter, instant cache)\n  • PulseDB (WAL): Compacted and synced to disk\n  • Restarting engine in 500ms...\n\nDashboard will reconnect in 3 seconds.\n"
@@ -881,10 +929,7 @@ async fn cmd_resolve(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
 
     let resolve_result = match state.upstreams.resolve(&wire).await {
         Some(res) => Some(res),
-        None => match state.upstreams.resolve_race(&wire).await {
-            Some(res) => Some(res),
-            None => state.upstreams.resolve_root_hints(&wire).await,
-        },
+        None => state.upstreams.resolve_race(&wire).await,
     };
 
     let elapsed = start.elapsed();
@@ -1159,24 +1204,40 @@ async fn cmd_dnssec(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
     if args.is_empty() || args[0].eq_ignore_ascii_case("status") {
         return (
             format!(
-                "── [ DNSSEC VALIDATOR STATUS ] ─────────────────────────────────\nValidator RFC:      RFC 4035 Section 5.5\nValidation Counter: {} queries verified\nTrust Anchors:      IANA Root Trust Anchor Active\nEnforcement:        SERVFAIL (RCODE 2) on BOGUS signatures with EDE 6",
+                "DNSSEC forwarding checks: {}. AD is accepted only from explicitly trusted HTTPS upstreams.",
                 state.metrics.dnssec_validations.load(Ordering::Relaxed)
             ),
             "ok".into(),
         );
     }
-
     if args[0].eq_ignore_ascii_case("test") {
-        let domain = args.get(1).copied().unwrap_or("cloudflare.com");
+        let domain = match crate::security::sanitizer::sanitize_domain(
+            args.get(1).copied().unwrap_or("cloudflare.com"),
+        ) {
+            Ok(domain) => domain,
+            Err(error) => return (error.into(), "error".into()),
+        };
+        let wire = crate::dns::parser::ensure_edns0_do_bit(&build_query_wire(&domain, 1));
+        let (reply, _, verdict, _) = crate::server::doh::process_dns_wire_packet_full(
+            state.clone(),
+            &wire,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            None,
+            "Console",
+        )
+        .await;
+        if reply.len() < 12 {
+            return ("No valid DNS response".into(), "error".into());
+        }
         return (
             format!(
-                "── [ DNSSEC TEST FOR: {} ] ────────────────────────────────────\n1. Fetching DNSKEY RRSet for zone...\n2. Validating DS Key Tag against IANA Trust Anchor...\n3. Cryptographic Signature Verification: VALID\nStatus: SECURE (Authenticated Data flag set)",
-                domain
+                "Domain: {domain}\nDNSSEC: {verdict}\nRCODE: {}\nAD: {}",
+                reply[3] & 15,
+                reply[3] & 32 != 0
             ),
             "ok".into(),
         );
     }
-
     (
         "Usage: dnssec status | dnssec test <domain>".into(),
         "error".into(),
@@ -1287,7 +1348,7 @@ async fn cmd_block(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
             total_pages.max(1)
         );
 
-        let skip = (page - 1) * per_page;
+        let skip = (page - 1).saturating_mul(per_page);
         for (idx, (dom, entry)) in blk.iter().skip(skip).take(per_page).enumerate() {
             out.push_str(&format!(
                 "  [{}] {:<35} Reason: {}\n",
@@ -1309,27 +1370,29 @@ async fn cmd_block(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
         "Console manual block".into()
     };
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
+    if reason.len() > 256 {
+        return ("Block reason exceeds 256 bytes".into(), "error".into());
+    }
     {
         let mut rules = state.custom_blocklist.write();
-        if let Err(error) = state.wal.append_block(&domain) {
-            return (format!("Could not save block rule: {error}"), "error".into());
+        let entry = BlockEntry {
+            domain: domain.clone(),
+            reason: reason.clone(),
+            source: "manual".into(),
+            tag: "MANUAL".into(),
+            auto: false,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        };
+        if let Err(error) = state.wal.add_block_entries(std::slice::from_ref(&entry)) {
+            return (
+                format!("Could not save block rule: {error}"),
+                "error".into(),
+            );
         }
-        rules.insert(
-            domain.clone(),
-            BlockEntry {
-                domain: domain.clone(),
-                reason: reason.clone(),
-                source: "manual".into(),
-                tag: "MANUAL".into(),
-                auto: false,
-                created_at: now,
-            },
-        );
+        rules.insert(domain.clone(), entry);
     }
     state.flush_all_caches().await;
 
@@ -1354,7 +1417,10 @@ async fn cmd_unblock(state: &Arc<AppState>, args: &[&str]) -> (String, String) {
         let mut rules = state.custom_blocklist.write();
         if rules.contains_key(&domain) {
             if let Err(error) = state.wal.remove_rules("B", [domain.as_str()]) {
-                return (format!("Could not remove block rule: {error}"), "error".into());
+                return (
+                    format!("Could not remove block rule: {error}"),
+                    "error".into(),
+                );
             }
             rules.remove(&domain).is_some()
         } else {
@@ -1402,7 +1468,10 @@ async fn cmd_whitelist(state: &Arc<AppState>, args: &[&str]) -> (String, String)
     {
         let mut rules = state.custom_whitelist.write();
         if let Err(error) = state.wal.append_whitelist(&domain) {
-            return (format!("Could not save whitelist rule: {error}"), "error".into());
+            return (
+                format!("Could not save whitelist rule: {error}"),
+                "error".into(),
+            );
         }
         rules.insert(domain.clone());
     }
@@ -1425,7 +1494,10 @@ async fn cmd_unwhitelist(state: &Arc<AppState>, args: &[&str]) -> (String, Strin
         let mut rules = state.custom_whitelist.write();
         if rules.contains(&domain) {
             if let Err(error) = state.wal.remove_rules("W", [domain.as_str()]) {
-                return (format!("Could not remove whitelist rule: {error}"), "error".into());
+                return (
+                    format!("Could not remove whitelist rule: {error}"),
+                    "error".into(),
+                );
             }
             rules.remove(&domain)
         } else {
@@ -1663,11 +1735,15 @@ fn cmd_mode(state: &AppState, args: &[&str]) -> (String, String) {
 
     match args[0].to_lowercase().as_str() {
         "public" => {
-            state.is_private_mode.store(false, Ordering::Relaxed);
+            if let Err(e) = state.wal.set_flag("private", &state.is_private_mode, false) {
+                return (e.to_string(), "error".into());
+            }
             ("DNS Mode set to: PUBLIC (Open access)".into(), "ok".into())
         }
         "private" => {
-            state.is_private_mode.store(true, Ordering::Relaxed);
+            if let Err(e) = state.wal.set_flag("private", &state.is_private_mode, true) {
+                return (e.to_string(), "error".into());
+            }
             (
                 "DNS Mode set to: PRIVATE (Authentication token required)".into(),
                 "ok".into(),
@@ -1691,11 +1767,21 @@ fn cmd_block_mode(state: &AppState, args: &[&str]) -> (String, String) {
 
     match args[0].to_lowercase().as_str() {
         "on" | "enable" | "1" => {
-            state.blocking_enabled.store(true, Ordering::Relaxed);
+            if let Err(e) = state
+                .wal
+                .set_flag("blocking", &state.blocking_enabled, true)
+            {
+                return (e.to_string(), "error".into());
+            }
             ("Threat Blocking is now ENABLED.".into(), "ok".into())
         }
         "off" | "disable" | "0" => {
-            state.blocking_enabled.store(false, Ordering::Relaxed);
+            if let Err(e) = state
+                .wal
+                .set_flag("blocking", &state.blocking_enabled, false)
+            {
+                return (e.to_string(), "error".into());
+            }
             (
                 "Threat Blocking is now DISABLED (Queries will pass through without filtering)."
                     .into(),
@@ -1718,12 +1804,12 @@ fn cmd_token(state: &AppState, args: &[&str]) -> (String, String) {
         let name = args.get(1).copied().unwrap_or("device-1");
         let token = crate::security::auth::generate_hmac_token(
             &state.config.dns_token_secret,
-            name,
+            "/dns-query",
             86400 * 365,
         );
         return (
             format!(
-                "Generated Endpoint Token for '{}':\n\nToken: {}\nDoH Path: /dns-query/{}",
+                "Generated Endpoint Token for '{}':\n\nToken: {}\nDoH Path: /dns-query?token={}",
                 name, token, token
             ),
             "ok".into(),
@@ -1796,7 +1882,7 @@ fn cmd_logs(state: &AppState, args: &[&str]) -> String {
             log.proto,
             log.qtype,
             if log.domain.len() > 32 {
-                format!("{}...", &log.domain[..29])
+                format!("{}...", log.domain.chars().take(29).collect::<String>())
             } else {
                 log.domain.clone()
             },
@@ -1833,6 +1919,8 @@ mod tests {
             dns_master_key: "secret123".into(),
             dns_token_secret: "toksecret123".into(),
             dns_access_mode: "private".into(),
+            trusted_proxies: vec![],
+            trusted_client_ip_header: http::HeaderName::from_static("x-forwarded-for"),
             upstream_cron: "*/30 * * * *".into(),
             upstream_tz: "UTC".into(),
             safe_browsing_keys: vec![],
@@ -1998,10 +2086,7 @@ mod tests {
         // Test software list & versions alias
         let (out, status) = execute_command(&state, "software list").await;
         assert_eq!(status, "ok");
-        assert!(
-            out.contains("Active Running Target : /amardns")
-                || out.contains("No software binaries")
-        );
+        assert!(out.contains("Active Running Target : ") || out.contains("No software binaries"));
 
         let (out_alias, status_alias) = execute_command(&state, "versions").await;
         assert_eq!(status_alias, "ok");
@@ -2041,6 +2126,6 @@ mod tests {
 
         let (out, status) = execute_command(&state, "rm amardns-nonexistent_file_abc123.bak").await;
         assert_eq!(status, "error");
-        assert!(out.contains("not found"));
+        assert!(out.contains("Security restriction"));
     }
 }
