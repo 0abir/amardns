@@ -1730,6 +1730,14 @@ pub async fn self_rollback_key_handler(
 }
 
 pub(super) fn release_update_available(release: &serde_json::Value) -> bool {
+    update_available_for_build(release, env!("CARGO_PKG_VERSION"), running_sha256())
+}
+
+fn update_available_for_build(
+    release: &serde_json::Value,
+    running_version: &str,
+    running_digest: Option<&str>,
+) -> bool {
     if release["assets"]
         .as_array()
         .and_then(|assets| signed_release_binary_name(assets, cfg!(target_arch = "aarch64")))
@@ -1740,12 +1748,14 @@ pub(super) fn release_update_available(release: &serde_json::Value) -> bool {
     let Some(latest) = release["tag_name"].as_str().and_then(release_version_tuple) else {
         return false;
     };
-    let current = release_version_tuple(env!("CARGO_PKG_VERSION"));
-    Some(latest) > current
-        || (Some(latest) == current
+    let Some(current) = release_version_tuple(running_version) else {
+        return false;
+    };
+    latest > current
+        || (latest == current
             && release_asset_sha256(release, cfg!(target_arch = "aarch64"))
-                .zip(running_sha256())
-                .is_some_and(|(latest, running)| latest != running))
+                .zip(running_digest)
+                .is_some_and(|(latest, running)| !latest.eq_ignore_ascii_case(running)))
 }
 
 async fn handle_self_update_check(
@@ -2550,7 +2560,23 @@ fn format_relative_time_str(rfc3339_str: &str) -> String {
 }
 
 fn release_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    let core = if let Some((core, suffix)) = tag.split_once('-') {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return None;
+        }
+        core
+    } else {
+        tag
+    };
+    if !core.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut parts = core.split('.');
     let version = (
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
@@ -2885,9 +2911,10 @@ fn release_asset_sha256(release: &serde_json::Value, arm64: bool) -> Option<&str
     let assets = release["assets"].as_array()?;
     let name =
         signed_release_binary_name(assets, arm64).or_else(|| release_binary_name(assets, arm64))?;
-    assets.iter().find(|asset| asset["name"] == name)?["digest"]
+    let digest = assets.iter().find(|asset| asset["name"] == name)?["digest"]
         .as_str()?
-        .strip_prefix("sha256:")
+        .strip_prefix("sha256:")?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
 }
 
 fn build_history_path() -> &'static std::path::Path {
@@ -3190,9 +3217,8 @@ pub async fn perform_download_and_install(
     stage_binary_file(&staged.0, &bin_bytes, true)?;
     let installed_version =
         probe_installed_version(&staged.0, &crate::config::Config::from_env().db_path).await?;
-    if release_version_tuple(tag_name.split('-').next().unwrap_or_default())
-        != release_version_tuple(&installed_version)
-    {
+    let base_version = release_version_tuple(tag_name).ok_or("Invalid release tag version")?;
+    if Some(base_version) != release_version_tuple(&installed_version) {
         return Err("Release tag and embedded binary version differ".into());
     }
 
@@ -3275,6 +3301,55 @@ fn restart_installed(target: std::path::PathBuf, operation: tokio::sync::OwnedMu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_version_successor_uses_signed_assets_and_the_running_digest() {
+        let name = binary_variants(cfg!(target_arch = "aarch64"))[0];
+        let previous = sha256_hex(b"old");
+        let candidate = sha256_hex(b"new");
+        let mut release = serde_json::json!({"assets":[
+            {"name":name,"digest":format!("sha256:{candidate}")},
+            {"name":format!("{name}.sha256")},{"name":format!("{name}.sig")}
+        ]});
+        for tag in [
+            "v1.0.45",
+            "v1.0.45-ultimate",
+            "v1.0.45-patch.1-beta",
+            "v1.0.45-custom.4",
+        ] {
+            release["tag_name"] = tag.into();
+            assert!(update_available_for_build(
+                &release,
+                "1.0.45",
+                Some(&previous)
+            ));
+            assert!(!update_available_for_build(
+                &release,
+                "1.0.45",
+                Some(&candidate)
+            ));
+            assert!(!update_available_for_build(
+                &release,
+                "1.0.46",
+                Some(&previous)
+            ));
+        }
+        for malformed in ["v1.0.45-", "v1.0.45.1", "v1.0.45-bad/tag", "nightly"] {
+            assert_eq!(release_version_tuple(malformed), None);
+        }
+        release["assets"][0]["digest"] = "sha256:invalid".into();
+        assert!(!update_available_for_build(
+            &release,
+            "1.0.45",
+            Some(&previous)
+        ));
+        release["assets"].as_array_mut().unwrap().pop();
+        assert!(!update_available_for_build(
+            &release,
+            "1.0.44",
+            Some(&previous)
+        ));
+    }
 
     #[test]
     fn installed_build_labels_follow_the_running_digest() {
