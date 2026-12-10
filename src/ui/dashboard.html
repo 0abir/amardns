@@ -1810,10 +1810,14 @@ function feedCrossMatchRow(ai) {
   if (ai.feedSyncInProgress) return [label, 'Synchronizing', 'cv-w'];
   if (!ai.abirOk || !ai.commonOk) return [label, 'Feed unavailable', 'cv-b'];
   if (ai.abirCrossMatched && ai.commonCrossMatched) return [label, '100% Verified', 'cv-g'];
-  var threatGap = Math.max(0, ai.abirTotalEntries - ai.abirSize);
-  var whitelistGap = Math.max(0, ai.commonTotalEntries - ai.commonSize);
-  return [label, 'Loaded · ' + threatGap.toLocaleString() + ' threat and ' +
-    whitelistGap.toLocaleString() + ' whitelist entries below expected', 'cv-w'];
+  if (!ai.feedTotalsAvailable) return [label, 'Loaded · published totals unavailable', 'cv-w'];
+  var threat = ai.abirSize - ai.abirTotalEntries;
+  var whitelist = ai.commonSize - ai.commonTotalEntries;
+  function difference(count) {
+    if (count === 0) return 'matches';
+    return Math.abs(count).toLocaleString() + (count < 0 ? ' below' : ' above') + ' expected';
+  }
+  return [label, 'Loaded · threat ' + difference(threat) + '; whitelist ' + difference(whitelist), 'cv-w'];
 }
 function fmt(n){if(n==null)return'—';n=+n;if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return''+Math.round(n);}
 function fms(ms){if(!ms&&ms!==0)return'—';if(ms>=1000)return(ms/1000).toFixed(1)+'s';return ms+'ms';}
@@ -4222,7 +4226,7 @@ function checkBinaryUpdate(){
         if(d.update_available){
           msg.style.background='rgba(0,255,100,0.15)';
           msg.style.color='var(--good)';
-          msg.innerHTML='Update Available: <strong>'+d.latest_version+'</strong>. Click "Update Binary Now" to hot-deploy.';
+          msg.textContent='Update Available: '+d.latest_version+'. Click "Update Binary Now" to hot-deploy.';
         } else {
           msg.style.background='rgba(0,229,204,0.1)';
           msg.style.color='var(--acc)';

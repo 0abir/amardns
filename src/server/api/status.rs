@@ -585,8 +585,8 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
     } else {
         wl_bloom_cnt
     };
-    let abir_crossmatched = threat_bloom_cnt >= effective_threat_total && threat_bloom_cnt > 0;
-    let common_crossmatched = wl_bloom_cnt >= effective_white_total && wl_bloom_cnt > 0;
+    let abir_crossmatched = exp_threat_total > 0 && threat_bloom_cnt == exp_threat_total;
+    let common_crossmatched = exp_white_total > 0 && wl_bloom_cnt == exp_white_total;
     let feed_overlap = state.feed_overlap_count.load(Ordering::Relaxed);
     let total_bloom_domains = threat_bloom_cnt + wl_bloom_cnt;
     let threats_blocked = state.metrics.threat_blocks.load(Ordering::Relaxed);
@@ -866,6 +866,7 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
             "swarmAlarms": swarm_alarms,
             "abirOk": threat_bloom_cnt > 0,
             "commonOk": wl_bloom_cnt > 0,
+            "feedTotalsAvailable": exp_threat_total > 0 && exp_white_total > 0,
             "abirCrossMatched": abir_crossmatched,
             "commonCrossMatched": common_crossmatched,
             "feedOverlapCount": feed_overlap,
@@ -1099,4 +1100,46 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn feed_cross_match_requires_published_totals_and_equal_counts() {
+        let mut config = Config::from_env();
+        config.db_path = ":memory:".to_string();
+        let state = AppState::new(config);
+        state.threat_bloom.write().insert("blocked.test");
+        state.feed_whitelist.write().bloom.insert("allowed.test");
+
+        async fn status(state: &AppState) -> serde_json::Value {
+            let response = build_status_response(state, AuthRole::Admin);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let missing_totals = status(&state).await;
+        assert_eq!(missing_totals["ai"]["feedTotalsAvailable"], false);
+        assert_eq!(missing_totals["ai"]["abirCrossMatched"], false);
+        assert_eq!(missing_totals["ai"]["commonCrossMatched"], false);
+        assert_eq!(missing_totals["ai"]["feedSyncInProgress"], false);
+
+        state.expected_threat_total.store(1, Ordering::Relaxed);
+        state.expected_whitelist_total.store(1, Ordering::Relaxed);
+        let exact_totals = status(&state).await;
+        assert_eq!(exact_totals["ai"]["feedTotalsAvailable"], true);
+        assert_eq!(exact_totals["threatIntelligence"]["crossMatched"], true);
+
+        state.threat_bloom.write().insert("another.test");
+        state.expected_whitelist_total.store(2, Ordering::Relaxed);
+        let mismatched_totals = status(&state).await;
+        assert_eq!(mismatched_totals["ai"]["abirCrossMatched"], false);
+        assert_eq!(mismatched_totals["ai"]["commonCrossMatched"], false);
+        assert_eq!(mismatched_totals["ai"]["feedSyncInProgress"], false);
+    }
 }

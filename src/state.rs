@@ -1536,13 +1536,8 @@ impl AppState {
                 "[threat-feed] Double-buffered hot-swap complete: {} domains loaded (0 downtime).",
                 block_count
             );
-            if expected_block > 0 {
-                self.expected_threat_total
-                    .store(expected_block, Ordering::Relaxed);
-            } else {
-                self.expected_threat_total
-                    .store(block_count, Ordering::Relaxed);
-            }
+            self.expected_threat_total
+                .store(expected_block, Ordering::Relaxed);
         }
 
         if white_ok {
@@ -1551,13 +1546,8 @@ impl AppState {
                 exact: new_exact,
                 wildcards: new_wildcards,
             };
-            if expected_white > 0 {
-                self.expected_whitelist_total
-                    .store(expected_white, Ordering::Relaxed);
-            } else {
-                self.expected_whitelist_total
-                    .store(white_count, Ordering::Relaxed);
-            }
+            self.expected_whitelist_total
+                .store(expected_white, Ordering::Relaxed);
         }
 
         if block_ok && white_ok {
@@ -1569,8 +1559,10 @@ impl AppState {
         let exp_w = self.expected_whitelist_total.load(Ordering::Relaxed);
         let is_crossmatched = block_ok
             && white_ok
-            && (exp_b == 0 || block_count >= exp_b)
-            && (exp_w == 0 || white_count >= exp_w);
+            && exp_b > 0
+            && exp_w > 0
+            && block_count == exp_b
+            && white_count == exp_w;
 
         info!(
             "[threat_feed] Feed sync & crossmatch completed: {}/{} blocked rules, {}/{} whitelist rules (crossmatched: {}, {} overlap prioritized)",
@@ -2131,8 +2123,10 @@ mod tests {
 
         let is_crossmatched = block_count > 0
             && white_count > 0
-            && (exp_b == 0 || block_count >= exp_b)
-            && (exp_w == 0 || white_count >= exp_w);
+            && exp_b > 0
+            && exp_w > 0
+            && block_count == exp_b
+            && white_count == exp_w;
 
         assert!(
             !is_crossmatched,
