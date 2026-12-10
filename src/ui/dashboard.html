@@ -1300,6 +1300,10 @@ footer{text-align:center;padding:22px 0 6px;font-size:9px;color:var(--mut);lette
     <button class="btn btn-g" id="btn-add-wl">+ Whitelist</button>
   </div>
 
+  <div class="sh">Recent whitelist hits</div>
+  <button class="btn" id="btn-refresh-wl-hits" type="button">Refresh whitelist hits</button>
+  <ul id="wl-hits" aria-label="Recent whitelist hits"></ul>
+
   <div class="sh" style="color:var(--acc)">Bypasslist</div>
   <div style="color:var(--sub);font-size:11px;margin-bottom:8px">Bypassed domains unconditionally bypass ALL security, rebinding, GSB, and threat filters. Accepts asterisks (*) and bulk input.</div>
   <div class="ap" style="margin-bottom:6px"><div class="apb"><div class="btags" id="bptags"><span style="color:var(--mut);font-size:8px">Loading…</span></div></div></div>
@@ -3675,8 +3679,25 @@ function setWlPage(p){
   _wlPage=p;
   loadWhitelist();
 }
+function renderWhitelistHits(hits, emptyMessage){
+  var list=document.getElementById('wl-hits');
+  list.replaceChildren();
+  if(!hits.length){
+    var item=document.createElement('li');
+    item.textContent=emptyMessage;
+    list.appendChild(item);
+    return;
+  }
+  hits.forEach(function(hit){
+    var item=document.createElement('li');
+    var label=hit.overridden_block?'Saved from blocking ('+hit.overridden_block+')':'Whitelist hit';
+    item.textContent=hit.domain+' · '+label+' · '+new Date(hit.timestamp*1000).toLocaleString();
+    list.appendChild(item);
+  });
+}
 function loadWhitelist(){
   api('/api/whitelist').then(function(d){
+    renderWhitelistHits(d.recentHits||[],'No whitelist hits yet.');
     var tags=document.getElementById('wltags');
     if(!d.domains||!d.domains.length){
       tags.innerHTML='<span style="color:var(--mut);font-size:8px">Whitelist empty.</span>';
@@ -3723,7 +3744,11 @@ function loadWhitelist(){
     }
     var newHtml=html.join('');if(tags.innerHTML!==newHtml&&!isNodeSelected(tags)&&!_isMouseDown)tags.innerHTML=newHtml;
     renderPagination('wltags-paging',_wlPage,totalPages,grouped.order.length,d.domains.length,'setWlPage');
-  }).catch(function(e){var tags=document.getElementById('wltags');if(tags)tags.innerHTML='<span style="color:var(--mut);font-size:8px">Whitelist empty.</span>';});
+  }).catch(function(){
+    renderWhitelistHits([],'Could not load whitelist hits.');
+    var tags=document.getElementById('wltags');
+    if(tags)tags.textContent='Could not load manual whitelist rules.';
+  });
 }
 function addWhitelist(){
   var v=document.getElementById('wl-in').value.trim();
@@ -4915,6 +4940,7 @@ on('btn-add-block','click',addBlock);
 on('block-in','keydown',function(e){if(e.key==='Enter')addBlock();});
 on('btn-clear-wl','click',clearWhitelist);
 on('btn-add-wl','click',addWhitelist);
+on('btn-refresh-wl-hits','click',loadWhitelist);
 on('wl-in','keydown',function(e){if(e.key==='Enter')addWhitelist();});
 on('btn-clear-bp','click',clearBypasslist);
 on('btn-add-bp','click',addBypass);

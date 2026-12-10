@@ -1,6 +1,6 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -17,6 +17,15 @@ use crate::security::safe_browsing::SafeBrowsingClient;
 use crate::security::schedule::ScheduleStore;
 use crate::storage::wal::WalStorage;
 use crate::telemetry::metrics::Metrics;
+
+const RECENT_WHITELIST_HIT_LIMIT: usize = 100;
+
+#[derive(Clone, Serialize)]
+pub(crate) struct WhitelistHit {
+    pub domain: String,
+    pub timestamp: u64,
+    pub overridden_block: Option<&'static str>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionLog {
@@ -180,6 +189,7 @@ pub struct AppState {
     pub recent_actions: RwLock<Vec<ActionLog>>,
     pub recent_anomalies: RwLock<Vec<AnomalyLog>>,
     pub recent_queries: RwLock<Vec<QueryLog>>,
+    pub(crate) recent_whitelist_hits: RwLock<VecDeque<WhitelistHit>>,
     pub next_log_id: AtomicU64,
     pub heatmap: RwLock<HashMap<String, HeatmapRecord>>,
     pub config_decisions: RwLock<Vec<ConfigDecision>>,
@@ -323,6 +333,7 @@ impl AppState {
             recent_actions: RwLock::new(initial_actions),
             recent_anomalies: RwLock::new(initial_anomalies),
             recent_queries: RwLock::new(initial_queries),
+            recent_whitelist_hits: RwLock::new(VecDeque::with_capacity(RECENT_WHITELIST_HIT_LIMIT)),
             next_log_id: AtomicU64::new(1),
             heatmap: RwLock::new(heatmap),
             config_decisions: RwLock::new(initial_decisions),
@@ -557,6 +568,11 @@ impl AppState {
 
         // 1. Exact Whitelist (Absolute highest priority: Explicit domain whitelist always wins)
         if self.is_exact_whitelisted(&clean) {
+            let overridden_block = self.schedule_store.is_blocked_now(&clean)
+                .map(|_| "Scheduled block")
+                .or_else(|| self.is_exact_custom_blocked(&clean).map(|_| "Exact block"))
+                .or_else(|| self.is_wildcard_custom_blocked(&clean).map(|_| "Wildcard block"));
+            self.record_whitelist_hit(clean, overridden_block);
             return (false, false, "whitelisted");
         }
 
@@ -596,6 +612,8 @@ impl AppState {
 
         // 4. Wildcard Whitelist (Protects all other subdomains under *.whitelist)
         if self.is_wildcard_whitelisted(&clean) {
+            let overridden_block = self.is_wildcard_custom_blocked(&clean).map(|_| "Wildcard block");
+            self.record_whitelist_hit(clean, overridden_block);
             return (false, false, "whitelist_feed");
         }
 
@@ -982,15 +1000,17 @@ impl AppState {
         guard_wl.contains(domain) && !domain.contains('*')
     }
 
-    pub fn is_exact_blocked(&self, domain: &str) -> Option<&'static str> {
-        let is_wl_apex = self.feed_whitelist.read().wildcards.contains(domain);
+    fn is_exact_custom_blocked(&self, domain: &str) -> Option<&'static str> {
+        self.custom_blocklist.read().get(domain)
+            .filter(|entry| !entry.domain.contains('*'))
+            .map(|entry| Self::block_reason_tag(&entry.reason))
+    }
 
-        let guard = self.custom_blocklist.read();
-        if let Some(entry) = guard.get(domain) {
-            if !entry.domain.contains('*') {
-                return Some(Self::block_reason_tag(&entry.reason));
-            }
+    pub fn is_exact_blocked(&self, domain: &str) -> Option<&'static str> {
+        if let Some(reason) = self.is_exact_custom_blocked(domain) {
+            return Some(reason);
         }
+        let is_wl_apex = self.feed_whitelist.read().wildcards.contains(domain);
         if !is_wl_apex {
             let g_bloom = self.threat_bloom.read();
             if g_bloom.contains(domain) {
@@ -1074,6 +1094,22 @@ impl AppState {
     fn is_threat_parent(&self, domain: &str) -> bool {
         let filter = self.threat_bloom.read();
         parent_domains(domain).any(|parent| filter.contains(parent) || filter.contains_wildcard(parent))
+    }
+
+    fn record_whitelist_hit(&self, domain: String, overridden_block: Option<&'static str>) {
+        let timestamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs();
+        let mut hits = self.recent_whitelist_hits.write();
+        if let Some(last) = hits.back_mut()
+            && last.domain == domain && last.overridden_block == overridden_block
+        {
+            last.timestamp = timestamp;
+            return;
+        }
+        if hits.len() == RECENT_WHITELIST_HIT_LIMIT {
+            hits.pop_front();
+        }
+        hits.push_back(WhitelistHit { domain, timestamp, overridden_block });
     }
 
     pub fn record_heatmap(&self, domain: &str) {
@@ -1710,6 +1746,49 @@ mod tests {
 
         let wl = state.custom_whitelist.read();
         assert!(!wl.contains("tracker.adguard.com"));
+    }
+
+    #[tokio::test]
+    async fn whitelist_hits_are_bounded_and_report_only_overridden_rules() {
+        let mut config = Config::from_env();
+        config.db_path = ":memory:".to_string();
+        let state = AppState::new(config);
+        state.feed_whitelist.write().wildcards.insert("allowed.test".into());
+        let add_block = |domain: &str| {
+            state.custom_blocklist.write().insert(domain.into(), BlockEntry {
+                domain: domain.into(),
+                reason: "custom_block".into(),
+                source: "manual".into(),
+                tag: "CUSTOM".into(),
+                auto: false,
+                created_at: 0,
+            });
+        };
+
+        state.threat_bloom.write().insert("allowed.test");
+        assert!(!state.check_domain("allowed.test").0);
+        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, None);
+
+        add_block("blocked.allowed.test");
+        assert!(state.check_domain("blocked.allowed.test").0);
+        assert_eq!(state.recent_whitelist_hits.read().len(), 1);
+        state.custom_whitelist.write().insert("blocked.allowed.test".into());
+        assert!(!state.check_domain("blocked.allowed.test").0);
+        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, Some("Exact block"));
+
+        add_block("*.allowed.test");
+        assert!(!state.check_domain("other.allowed.test").0);
+        assert_eq!(state.recent_whitelist_hits.read().back().unwrap().overridden_block, Some("Wildcard block"));
+        assert!(!state.check_domain("other.allowed.test").0);
+        assert_eq!(state.recent_whitelist_hits.read().len(), 3);
+
+        for index in 0..RECENT_WHITELIST_HIT_LIMIT {
+            assert!(!state.check_domain(&format!("hit-{index}.allowed.test")).0);
+        }
+        let hits = state.recent_whitelist_hits.read();
+        assert_eq!(hits.len(), RECENT_WHITELIST_HIT_LIMIT);
+        assert_eq!(hits.front().unwrap().domain, "hit-0.allowed.test");
+        assert_eq!(state.custom_whitelist.read().len(), 1);
     }
 
     #[tokio::test]

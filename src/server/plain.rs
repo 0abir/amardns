@@ -224,7 +224,10 @@ pub async fn start_plain_udp(
                                             }
 
                                             // 2. Fast negative threat filter
-                                            if let Some((reason, _is_nx)) = state_worker.fast_neg_filter.get(&clean) {
+                                            if let Some((reason, _is_nx)) = state_worker.fast_neg_filter.get(&clean)
+                                                && state_worker.blocking_enabled.load(std::sync::atomic::Ordering::Relaxed)
+                                                && !state_worker.is_exact_whitelisted(&clean)
+                                            {
                                                 state_worker.metrics.threat_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 state_worker.metrics.fast_neg_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 state_worker.record_detected_block(&clean, reason);

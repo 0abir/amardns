@@ -410,7 +410,8 @@ pub async fn handle_get_whitelist(
         ).into_response();
     }
     let list: Vec<String> = state.custom_whitelist.read().iter().cloned().collect();
-    Json(serde_json::json!({ "ok": true, "domains": list })).into_response()
+    let hits: Vec<_> = state.recent_whitelist_hits.read().iter().rev().cloned().collect();
+    Json(serde_json::json!({ "ok": true, "domains": list, "recentHits": hits })).into_response()
 }
 
 pub async fn add_whitelist(
