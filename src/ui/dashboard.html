@@ -1805,6 +1805,16 @@ function toast(msg,type,dur){
   document.getElementById('tarea').appendChild(t);
   setTimeout(function(){t.remove();},dur||3000);
 }
+function feedCrossMatchRow(ai) {
+  var label = 'Feed Cross-Match';
+  if (ai.feedSyncInProgress) return [label, 'Synchronizing', 'cv-w'];
+  if (!ai.abirOk || !ai.commonOk) return [label, 'Feed unavailable', 'cv-b'];
+  if (ai.abirCrossMatched && ai.commonCrossMatched) return [label, '100% Verified', 'cv-g'];
+  var threatGap = Math.max(0, ai.abirTotalEntries - ai.abirSize);
+  var whitelistGap = Math.max(0, ai.commonTotalEntries - ai.commonSize);
+  return [label, 'Loaded · ' + threatGap.toLocaleString() + ' threat and ' +
+    whitelistGap.toLocaleString() + ' whitelist entries below expected', 'cv-w'];
+}
 function fmt(n){if(n==null)return'—';n=+n;if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return''+Math.round(n);}
 function fms(ms){if(!ms&&ms!==0)return'—';if(ms>=1000)return(ms/1000).toFixed(1)+'s';return ms+'ms';}
 function su(u){return'<span style="font-size:12px;opacity:.7;margin-left:2px">'+u+'</span>';}
@@ -2065,7 +2075,7 @@ function render(d){
     ['Swarm Flood Alarms',fmt(ai.swarmAlarms||0),ai.swarmAlarms>0?'cv-b':'cv-g'],
     ['ABIR Feed',ai.abirTotalEntries||ai.abirSize?Number(String(ai.abirTotalEntries||ai.abirSize).replace(/_/g,'')).toLocaleString()+' domains':'OFFLINE',ai.abirOk?'cv-g':'cv-b'],
     ['Common Whitelist',ai.commonTotalEntries||ai.commonSize?Number(String(ai.commonTotalEntries||ai.commonSize).replace(/_/g,'')).toLocaleString()+' rules':'OFFLINE',ai.commonOk?'cv-g':'cv-b'],
-    ['Feed Cross-Match',(ai.abirCrossMatched&&ai.commonCrossMatched)?'100% Verified':'Synchronizing',(ai.abirCrossMatched&&ai.commonCrossMatched)?'cv-g':'cv-w'],
+    feedCrossMatchRow(ai),
     ['Google Safe Browsing',ai.gsbOk?'ACTIVE ('+ai.gsbKeyCount+' keys)':'OFFLINE (No API key)',ai.gsbOk?'cv-g':'cv-b'],
     ['Domains in IQ Map',fmt(ai.domainIQSize||0),'cv-i'],
     ['Neural AI Inferences',fmt(ai.decisionsMade||0),'cv-t'],
@@ -3313,7 +3323,7 @@ function renderSecurity(d){
     ['Category Hits',fmt(ai.dccHits),ai.dccHits>0?'cv-w':'cv-g'],
     ['ABIR Blocks',fmt(ai.abirBlocks||0),ai.abirBlocks>0?'cv-b':'cv-g'],
     ['GSB API Blocks',fmt(ai.gsbBlocks||0),ai.gsbBlocks>0?'cv-b':'cv-g'],
-    ['Feed Cross-Match',(ai.abirCrossMatched&&ai.commonCrossMatched)?'100% Verified':'Synchronizing',(ai.abirCrossMatched&&ai.commonCrossMatched)?'cv-g':'cv-w'],
+    feedCrossMatchRow(ai),
     ['Common Whitelist',ai.commonTotalEntries||ai.commonSize?Number(String(ai.commonTotalEntries||ai.commonSize).replace(/_/g,'')).toLocaleString()+' rules':'OFFLINE',ai.commonOk?'cv-g':'cv-b'],
     ['Neural Classifications',fmt(ai.decisionsMade||0),'cv-t'],
     ['Answer Drifts',fmt(ai.answerDrifts),ai.answerDrifts>0?'cv-w':'cv-g'],
