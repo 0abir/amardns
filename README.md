@@ -288,16 +288,16 @@ All settings are configured via environment variables matching `src/config.rs`:
 | `BLOOM_THREAT_SIZE_MB` | `16` | Threat filter size in MiB. Rounded up to a power of two and bounded to a quarter of `TOTAL_MEM_CAP` so the previous and replacement filters can coexist. |
 | `TLS_CERT_PATH` | *(empty)* | Optional path to custom TLS certificate file (X.509 PEM). |
 | `TLS_KEY_PATH` | *(empty)* | Optional path to custom TLS private key file (PKCS#8 PEM). |
-| `AMARDNS_RELEASE_CDN` | *(empty)* | HTTPS base URL for an operator-managed release CDN or mirror. |
+| `AMARDNS_RELEASE_CDN` | `https://cdn.amardns.workers.dev` | Optional HTTPS base URL override for the release CDN. |
 
 ### Release CDN
 
-Set `AMARDNS_RELEASE_CDN` in the application environment to prefer your mirror for release checks and standalone update downloads. The mirror should serve these paths relative to the configured base URL.
+AmarDNS requests GitHub first for release checks and standalone update downloads. On HTTP 403 or 429 it retries the same request through the AmarDNS release CDN. Set `AMARDNS_RELEASE_CDN` to override the fallback URL. The mirror should serve these paths relative to the configured base URL.
 
 - `/releases/latest`, `/releases?per_page=100`, and `/releases/tags/<tag>` serve the corresponding GitHub Releases API JSON.
 - `/download/<tag>/<filename>` serves the release binary, SHA-256 checksum, and Ed25519 signature. Preserve the original asset names and bytes.
 
-AmarDNS falls back to GitHub on mirror request failures. The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation requires a valid checksum and verifies signatures whenever present. Container deployments use image rollouts.
+The latest-release check and release list each reuse successful responses for five minutes and failed responses for one minute. A mirror can continue serving previously published releases during a GitHub API rate limit. Standalone installation requires a valid checksum and verifies signatures whenever present. Container deployments use image rollouts.
 
 ### Release signing
 

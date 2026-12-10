@@ -2487,6 +2487,7 @@ fn release_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
 
 const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/0abir/amardns";
 const GITHUB_RELEASE_FILES: &str = "https://github.com/0abir/amardns/releases";
+const DEFAULT_RELEASE_CDN: &str = "https://cdn.amardns.workers.dev";
 
 fn release_cdn_url(base: &str, path: &str) -> Result<reqwest::Url, String> {
     let base = reqwest::Url::parse(base.trim()).map_err(|error| error.to_string())?;
@@ -2503,62 +2504,59 @@ fn release_cdn_url(base: &str, path: &str) -> Result<reqwest::Url, String> {
         .map_err(|error| error.to_string())
 }
 
+async fn get_release_bytes(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
+    let mut response = client.get(url).send().await
+        .map_err(|error| (error.status(), error.to_string()))?;
+    response.error_for_status_ref()
+        .map_err(|error| (error.status(), error.to_string()))?;
+
+    let mut data = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await
+        .map_err(|error| (error.status(), error.to_string()))?
+    {
+        if chunk.len() > max_bytes - data.len() {
+            return Err((None, "Release response exceeds the download size limit".into()));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data.freeze())
+}
+
+async fn fetch_release_with_fallback(
+    client: &reqwest::Client,
+    github: reqwest::Url,
+    cdn: impl FnOnce() -> Result<reqwest::Url, String>,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, String> {
+    match get_release_bytes(client, github, max_bytes).await {
+        Ok(data) => Ok(data),
+        Err((Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), github_error)) => {
+            let url = cdn().map_err(|error| {
+                format!("GitHub request failed: {github_error}; invalid release CDN URL: {error}")
+            })?;
+            get_release_bytes(client, url, max_bytes).await
+                .map_err(|(_, error)| format!("GitHub request failed: {github_error}; release CDN request failed: {error}"))
+        }
+        Err((_, error)) => Err(format!("GitHub request failed: {error}")),
+    }
+}
+
 async fn fetch_release_bytes(
     client: &reqwest::Client,
     path: &str,
     origin: &str,
     max_bytes: usize,
 ) -> Result<bytes::Bytes, String> {
-    async fn get(
-        client: &reqwest::Client,
-        url: reqwest::Url,
-        max_bytes: usize,
-    ) -> Result<bytes::Bytes, String> {
-        let mut response = client.get(url).send().await.map_err(|error| error.to_string())?;
-        if let Err(error) = response.error_for_status_ref() {
-            let headers = response.headers();
-            if matches!(response.status().as_u16(), 403 | 429)
-                && (response.status().as_u16() == 429
-                    || headers.contains_key(reqwest::header::RETRY_AFTER)
-                    || headers.get("x-ratelimit-remaining").is_some_and(|value| value == "0"))
-            {
-                return Err(format!(
-                    "Release endpoint rate limited the request (HTTP {}). Try again later or configure AMARDNS_RELEASE_CDN.",
-                    response.status().as_u16()
-                ));
-            }
-            return Err(error.to_string());
-        }
-        let mut data = bytes::BytesMut::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            if chunk.len() > max_bytes - data.len() {
-                return Err("Release response exceeds the download size limit".into());
-            }
-            data.extend_from_slice(&chunk);
-        }
-        Ok(data.freeze())
-    }
-
-    let cdn_error = match std::env::var("AMARDNS_RELEASE_CDN") {
-        Ok(base) if !base.trim().is_empty() => {
-            match release_cdn_url(&base, path) {
-                Ok(url) => match get(client, url, max_bytes).await {
-                    Ok(data) => return Ok(data),
-                    Err(error) => Some(error),
-                },
-                Err(error) => Some(error),
-            }
-        }
-        _ => None,
-    };
-    let url = reqwest::Url::parse(&format!("{origin}{path}")).map_err(|error| error.to_string())?;
-    get(client, url, max_bytes).await.map_err(|error| {
-        if let Some(cdn_error) = cdn_error {
-            format!("Release CDN request failed: {cdn_error}; GitHub request failed: {error}")
-        } else {
-            format!("GitHub request failed: {error}")
-        }
-    })
+    let github = reqwest::Url::parse(&format!("{origin}{path}")).map_err(|error| error.to_string())?;
+    fetch_release_with_fallback(client, github, || {
+        let base = std::env::var("AMARDNS_RELEASE_CDN").ok()
+            .filter(|base| !base.trim().is_empty());
+        release_cdn_url(base.as_deref().unwrap_or(DEFAULT_RELEASE_CDN), path)
+    }, max_bytes).await
 }
 
 pub(crate) async fn fetch_release_metadata(
@@ -3268,6 +3266,32 @@ mod tests {
 
         // 5. Cleanup
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn release_cdn_is_used_only_when_github_refuses_or_rate_limits() {
+        let app = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { "github" }))
+            .route("/forbidden", axum::routing::get(|| async { StatusCode::FORBIDDEN }))
+            .route("/limited", axum::routing::get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route("/mirror", axum::routing::get(|| async { "mirror" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |path: &str| reqwest::Url::parse(&format!("{origin}{path}")).unwrap();
+
+        let github = fetch_release_with_fallback(&client, url("/ok"), || panic!("unexpected mirror request"), 100).await.unwrap();
+        assert_eq!(github.as_ref(), b"github");
+        for path in ["/forbidden", "/limited"] {
+            let mirrored = fetch_release_with_fallback(&client, url(path), || Ok(url("/mirror")), 100).await.unwrap();
+            assert_eq!(mirrored.as_ref(), b"mirror");
+        }
+        let missing = fetch_release_with_fallback(&client, url("/missing"), || panic!("unexpected mirror request"), 100).await.unwrap_err();
+        assert!(missing.contains("404"));
+        let too_large = fetch_release_with_fallback(&client, url("/forbidden"), || Ok(url("/mirror")), 2).await.unwrap_err();
+        assert!(too_large.contains("download size limit"));
+        server.abort();
     }
 
     #[test]
