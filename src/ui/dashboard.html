@@ -1497,7 +1497,7 @@ footer{text-align:center;padding:22px 0 6px;font-size:9px;color:var(--mut);lette
       </div>
       <div class="brow-c" style="gap:8px;justify-content:center;flex-wrap:wrap">
         <button class="btn" id="btn-check-update">Check for Updates</button>
-        <button class="btn btn-ok" id="btn-apply-update">Update Binary Now</button>
+        <button class="btn btn-ok" id="btn-apply-update" disabled>Update Binary Now</button>
         <button class="btn btn-p" id="btn-select-version" style="display:inline-flex;align-items:center;gap:5px">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 14 14"/></svg>
           Select Version ▾
@@ -4247,12 +4247,25 @@ function renderRunningBuild(runtime){
     build.title=runtime.running_sha256 || '';
   }
 }
+var _updateAvailable = false;
+var _updateCheckSequence = 0;
+
+function setBinaryUpdateAvailable(available){
+  _updateAvailable = available;
+  var button = document.getElementById('btn-apply-update');
+  if(button)button.disabled = !available || Boolean(_D && _D.isViewOnly);
+}
+
 function checkBinaryUpdate(){
+  var sequence = ++_updateCheckSequence;
+  setBinaryUpdateAvailable(false);
   var msg=document.getElementById('fw-msg');
   if(msg){msg.style.display='block';msg.style.background='rgba(0,229,204,0.1)';msg.style.color='var(--acc)';msg.textContent='Querying GitHub releases…';}
   api('/api/system/update/runtime').then(renderRunningBuild).catch(function(){});
   api('/api/system/update/check').then(function(d){
+    if(sequence !== _updateCheckSequence)return;
     if(d.ok){
+      setBinaryUpdateAvailable(d.update_available === true);
       var srcEl=document.getElementById('fw-source');
       var latEl=document.getElementById('fw-lat-ver');
       if(srcEl){srcEl.textContent=d.has_backup?'Active (/amardns) [Fallback Ready]':'Active (/amardns)';srcEl.style.color=d.has_backup?'var(--good)':'var(--acc)';}
@@ -4271,6 +4284,7 @@ function checkBinaryUpdate(){
       }
     }
   }).catch(function(e){
+    if(sequence !== _updateCheckSequence)return;
     if(msg){msg.style.display='block';msg.style.background='rgba(255,45,107,0.1)';msg.style.color='var(--bad)';msg.textContent='Update check failed: '+e.message;}
     toast(e.message,'er');
   });
@@ -4316,17 +4330,13 @@ function _fwHidePanelAfterSuccess() {
   }, 3500);
 }
 
-var _selectedVersionForUpdate = null;
 var _allReleasesCache = [];
 var _latestReleaseTag = null;
 var _vpFilterMode = 'all';
 
 function _resetSelectedVersion() {
-  _selectedVersionForUpdate = null;
   var ind = document.getElementById('fw-target-indicator');
   if (ind) ind.style.display = 'none';
-  var btn = document.getElementById('btn-apply-update');
-  if (btn) btn.textContent = 'Update Binary Now';
 }
 
 function openVersionPicker() {
@@ -4527,15 +4537,12 @@ function renderReleaseList() {
       instBtn.textContent = 'Install ' + r.tag;
       instBtn.onclick = function() {
         closeVersionPicker();
-        _selectedVersionForUpdate = r.tag;
         var ind = document.getElementById('fw-target-indicator');
         var selVer = document.getElementById('fw-selected-ver');
         if (ind && selVer) {
           selVer.textContent = r.tag;
           ind.style.display = 'block';
         }
-        var applyBtn = document.getElementById('btn-apply-update');
-        if (applyBtn) applyBtn.textContent = 'Install ' + r.tag + ' Now';
         applyBinaryUpdate(r.tag);
       };
       right.appendChild(instBtn);
@@ -4547,7 +4554,8 @@ function renderReleaseList() {
 }
 
 function applyBinaryUpdate(customVer) {
-  var targetVer = customVer || _selectedVersionForUpdate || null;
+  if((_D && _D.isViewOnly) || (!customVer && !_updateAvailable))return;
+  var targetVer = customVer || null;
   var label = targetVer ? ('version ' + targetVer) : 'the latest AmarDNS binary';
   uiConfirm('Download and hot-deploy ' + label + ' to /amardns (backing up current to /amardns.bak)? The server will seamlessly restart in-place via execve.', {
     title: 'FIRMWARE // LIVE UPDATE CONFIRMATION',
@@ -4606,6 +4614,7 @@ function verifyBinaryRestart(d, action) {
         renderRunningBuild(runtime);
         toast(action + ' complete · ' + build, 'ok', 6000);
         _resetSelectedVersion();
+        checkBinaryUpdate();
         _fwHidePanelAfterSuccess();
         setTimeout(go, 1500);
       }).catch(function() {
