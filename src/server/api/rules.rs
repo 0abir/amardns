@@ -413,9 +413,31 @@ pub async fn handle_get_whitelist(
             Json(serde_json::json!({ "ok": false, "error": "Unauthorized: Master key or token required" })),
         ).into_response();
     }
-    let list: Vec<String> = state.custom_whitelist.read().iter().cloned().collect();
-    let hits: Vec<_> = state.recent_whitelist_hits.read().iter().rev().cloned().collect();
-    Json(serde_json::json!({ "ok": true, "domains": list, "recentHits": hits })).into_response()
+    let manual = state.custom_whitelist.read();
+    let observed = state.observed_whitelists.read();
+    let mut domains: Vec<serde_json::Value> = Vec::with_capacity(manual.len() + observed.len());
+    for entry in observed.values() {
+        let is_manual = manual.contains(&entry.domain);
+        domains.push(serde_json::json!({
+            "domain": entry.domain,
+            "reason": entry.reason,
+            "source": if is_manual { "manual" } else { entry.source.as_str() },
+            "tag": if is_manual { "MANUAL" } else { entry.tag.as_str() },
+            "createdAt": entry.created_at
+        }));
+    }
+    for domain in manual.iter() {
+        if !observed.contains_key(domain) {
+            domains.push(serde_json::json!({
+                "domain": domain,
+                "reason": "manual",
+                "source": "manual",
+                "tag": "MANUAL",
+                "createdAt": 0
+            }));
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "domains": domains })).into_response()
 }
 
 pub async fn add_whitelist(
@@ -543,11 +565,14 @@ pub async fn handle_delete_whitelist(
     };
     {
         let mut rules = state.custom_whitelist.write();
-        if let Err(error) = state.wal.remove_rules("W", [clean.as_str()]) {
-            return persistence_error(error);
+        if rules.contains(&clean) {
+            if let Err(error) = state.wal.remove_rules("W", [clean.as_str()]) {
+                return persistence_error(error);
+            }
+            rules.remove(&clean);
         }
-        rules.remove(&clean);
     }
+    state.observed_whitelists.write().remove(&clean);
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -599,6 +624,7 @@ pub async fn handle_clear_whitelist(
         }
         rules.clear();
     }
+    state.observed_whitelists.write().clear();
     state.flush_all_caches().await;
     broadcast_peer_sync(
         headers,
@@ -1358,4 +1384,55 @@ fn handle_delete_schedule(state: &AppState, id: u64) -> Response {
         "message": if removed { "Rule removed" } else { "Rule not found" }
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn whitelist_api_lists_crossmatch_winners_like_blocklist_and_allows_delete() {
+        let mut config = crate::config::Config::for_test();
+        config.dns_master_key = "test-key".into();
+        let state = AppState::new(config);
+
+        state.feed_whitelist.write().exact.insert("safe-only.example".into());
+        state.feed_whitelist.write().exact.insert("winner.example".into());
+        state.threat_bloom.write().insert("winner.example");
+        state.custom_whitelist.write().insert("manual.example".into());
+
+        assert!(!state.check_domain("safe-only.example").0);
+        assert!(!state.check_domain("winner.example").0);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer test-key".parse().unwrap(),
+        );
+        let resp = handle_get_whitelist(&state, None, &headers).await;
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let domains = json["domains"].as_array().unwrap();
+        assert_eq!(domains.len(), 2);
+        assert!(!domains.iter().any(|d| d["domain"] == "safe-only.example"));
+        assert!(domains.iter().any(|d| d["domain"] == "winner.example" && d["tag"] == "CROSSMATCH"));
+        assert!(domains.iter().any(|d| d["domain"] == "manual.example" && d["tag"] == "MANUAL"));
+
+        let del = handle_delete_whitelist(
+            &state,
+            None,
+            &headers,
+            DomainReq {
+                domain: Some("winner.example".into()),
+                domains: None,
+                reason: None,
+                source: None,
+                ttl: None,
+            },
+        )
+        .await;
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(state.observed_whitelists.read().is_empty());
+    }
 }

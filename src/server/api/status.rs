@@ -539,7 +539,7 @@ pub fn build_status_response(state: &AppState, auth: AuthRole) -> Response {
     };
 
     let blk_cnt = state.custom_blocklist.read().len();
-    let wl_cnt = state.custom_whitelist.read().len();
+    let wl_cnt = state.whitelist_display_count();
     let bp_cnt = state.custom_bypasslist.read().len();
     let upstreams = state.upstreams.snapshot();
     let active_upstreams = upstreams

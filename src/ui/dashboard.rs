@@ -32,5 +32,9 @@ mod tests {
         let rendered = render_dashboard("m_123'id", "iad");
         assert!(rendered.contains(r"var _CURRENT_MACHINE_ID='m_123\'id';"));
         assert!(rendered.contains(r"var _FLY_REGION='iad';"));
+        assert!(!rendered.contains("Recent whitelist hits"));
+        assert!(!rendered.contains("btn-refresh-wl-hits"));
+        assert!(!rendered.contains("id=\"wl-hits\""));
+        assert!(rendered.contains("renderWhitelistRow"));
     }
 }
