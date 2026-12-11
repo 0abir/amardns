@@ -586,7 +586,11 @@ impl AppState {
         // 1. Exact Whitelist (Absolute highest priority: Explicit domain whitelist always wins)
         if self.is_exact_whitelisted(&clean) {
             if let Some(overridden) = self.overridden_block_for_exact_whitelist(&clean) {
-                self.record_detected_whitelist(&clean, overridden);
+                self.record_detected_whitelist(&clean, overridden, "crossmatch", "CROSSMATCH");
+            } else if self.feed_whitelist.read().exact.contains(&clean) {
+                self.record_detected_whitelist(&clean, "whitelist_feed", "feed", "FEED");
+            } else {
+                self.record_detected_whitelist(&clean, "manual", "manual", "MANUAL");
             }
             return (false, false, "whitelisted");
         }
@@ -628,7 +632,11 @@ impl AppState {
         // 4. Wildcard Whitelist (Protects all other subdomains under *.whitelist)
         if self.is_wildcard_whitelisted(&clean) {
             if let Some(overridden) = self.overridden_block_for_wildcard_whitelist(&clean) {
-                self.record_detected_whitelist(&clean, overridden);
+                self.record_detected_whitelist(&clean, overridden, "crossmatch", "CROSSMATCH");
+            } else if self.is_feed_wildcard_whitelisted(&clean) {
+                self.record_detected_whitelist(&clean, "whitelist_feed", "feed", "FEED");
+            } else {
+                self.record_detected_whitelist(&clean, "manual", "manual", "MANUAL");
             }
             return (false, false, "whitelist_feed");
         }
@@ -1042,15 +1050,16 @@ impl AppState {
             || parent_domains(domain).any(|parent| whitelist.wildcards.contains(parent))
     }
 
+    fn is_feed_wildcard_whitelisted(&self, domain: &str) -> bool {
+        let whitelist = self.feed_whitelist.read();
+        whitelist.wildcards.contains(domain)
+            || parent_domains(domain).any(|parent| {
+                whitelist.exact.contains(parent) || whitelist.wildcards.contains(parent)
+            })
+    }
+
     pub fn is_wildcard_whitelisted(&self, domain: &str) -> bool {
-        let matches_feed = {
-            let whitelist = self.feed_whitelist.read();
-            whitelist.wildcards.contains(domain)
-                || parent_domains(domain).any(|parent| {
-                    whitelist.exact.contains(parent) || whitelist.wildcards.contains(parent)
-                })
-        };
-        matches_feed || self.is_custom_wildcard_whitelisted(domain)
+        self.is_feed_wildcard_whitelisted(domain) || self.is_custom_wildcard_whitelisted(domain)
     }
 
     pub fn is_custom_wildcard_whitelisted(&self, domain: &str) -> bool {
@@ -1148,7 +1157,7 @@ impl AppState {
         None
     }
 
-    fn record_detected_whitelist(&self, domain: &str, reason: &str) {
+    fn record_detected_whitelist(&self, domain: &str, reason: &str, source: &str, tag: &str) {
         let clean = domain.trim_end_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return;
@@ -1157,7 +1166,7 @@ impl AppState {
             .observed_whitelists
             .read()
             .get(&clean)
-            .is_some_and(|entry| entry.reason == reason)
+            .is_some_and(|entry| entry.reason == reason && entry.tag == tag)
         {
             return;
         }
@@ -1180,8 +1189,8 @@ impl AppState {
             WhitelistEntry {
                 domain: clean,
                 reason: reason.to_string(),
-                source: "crossmatch".to_string(),
-                tag: "CROSSMATCH".to_string(),
+                source: source.to_string(),
+                tag: tag.to_string(),
                 created_at: now,
             },
         );
@@ -1834,7 +1843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observed_whitelists_only_record_crossmatch_winners_and_are_bounded() {
+    async fn observed_whitelists_record_traffic_hits_with_crossmatch_and_feed_tags_and_are_bounded() {
         let state = AppState::new(Config::for_test());
         state
             .feed_whitelist
@@ -1860,12 +1869,28 @@ mod tests {
             );
         };
 
-        // Whitelisted domain with NO blocklist crossmatch must NOT appear.
+        // Ordinary whitelist traffic hits appear with FEED tag without modifying custom_whitelist.
         assert!(!state.check_domain("clean.allowed.test").0);
         assert!(!state.check_domain("ordinary.allowed.test").0);
-        assert!(state.observed_whitelists.read().is_empty());
+        assert_eq!(
+            state
+                .observed_whitelists
+                .read()
+                .get("clean.allowed.test")
+                .map(|e| e.tag.as_str()),
+            Some("FEED")
+        );
+        assert_eq!(
+            state
+                .observed_whitelists
+                .read()
+                .get("ordinary.allowed.test")
+                .map(|e| e.tag.as_str()),
+            Some("FEED")
+        );
+        assert!(state.custom_whitelist.read().is_empty());
 
-        // Wildcard whitelist apex winning against threat_bloom must appear.
+        // Wildcard whitelist apex winning against threat_bloom gets CROSSMATCH tag.
         state.threat_bloom.write().insert("allowed.test");
         assert!(!state.check_domain("allowed.test").0);
         assert_eq!(
@@ -1873,11 +1898,11 @@ mod tests {
                 .observed_whitelists
                 .read()
                 .get("allowed.test")
-                .map(|e| e.reason.as_str()),
-            Some("Overrode ThreatFeed")
+                .map(|e| (e.tag.as_str(), e.reason.as_str())),
+            Some(("CROSSMATCH", "Overrode ThreatFeed"))
         );
 
-        // Exact manual whitelist winning against exact custom block must appear.
+        // Exact manual whitelist winning against exact custom block gets CROSSMATCH tag.
         add_block("blocked.allowed.test");
         assert!(state.check_domain("blocked.allowed.test").0);
         state
@@ -1890,11 +1915,11 @@ mod tests {
                 .observed_whitelists
                 .read()
                 .get("blocked.allowed.test")
-                .map(|e| e.reason.as_str()),
-            Some("Overrode Exact block")
+                .map(|e| (e.tag.as_str(), e.reason.as_str())),
+            Some(("CROSSMATCH", "Overrode Exact block"))
         );
 
-        // Wildcard whitelist winning against wildcard custom block must appear without modifying custom_whitelist.
+        // Wildcard whitelist winning against wildcard custom block gets CROSSMATCH tag without modifying custom_whitelist.
         add_block("*.allowed.test");
         assert!(!state.check_domain("other.allowed.test").0);
         assert_eq!(
@@ -1902,13 +1927,12 @@ mod tests {
                 .observed_whitelists
                 .read()
                 .get("other.allowed.test")
-                .map(|e| e.reason.as_str()),
-            Some("Overrode Wildcard block")
+                .map(|e| (e.tag.as_str(), e.reason.as_str())),
+            Some(("CROSSMATCH", "Overrode Wildcard block"))
         );
         assert_eq!(state.custom_whitelist.read().len(), 1);
 
-        // Capacity bound holds when many crossmatch winners are observed.
-        state.threat_bloom.write().insert("allowed.test");
+        // Capacity bound holds when many hits are observed.
         for index in 0..=OBSERVED_WHITELIST_LIMIT {
             assert!(!state.check_domain(&format!("hit-{index}.allowed.test")).0);
         }

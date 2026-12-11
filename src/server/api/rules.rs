@@ -1414,8 +1414,8 @@ mod tests {
         let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let domains = json["domains"].as_array().unwrap();
-        assert_eq!(domains.len(), 2);
-        assert!(!domains.iter().any(|d| d["domain"] == "safe-only.example"));
+        assert_eq!(domains.len(), 3);
+        assert!(domains.iter().any(|d| d["domain"] == "safe-only.example" && d["tag"] == "FEED"));
         assert!(domains.iter().any(|d| d["domain"] == "winner.example" && d["tag"] == "CROSSMATCH"));
         assert!(domains.iter().any(|d| d["domain"] == "manual.example" && d["tag"] == "MANUAL"));
 
@@ -1433,6 +1433,6 @@ mod tests {
         )
         .await;
         assert_eq!(del.status(), StatusCode::OK);
-        assert!(state.observed_whitelists.read().is_empty());
+        assert!(!state.observed_whitelists.read().contains_key("winner.example"));
     }
 }
