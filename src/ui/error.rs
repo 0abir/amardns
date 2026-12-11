@@ -17,7 +17,11 @@ pub fn render_error_page(
     let safe_ip = html_escape(client_ip);
     let safe_region = html_escape(&region.to_ascii_uppercase());
     let safe_machine = html_escape(machine_id);
-    let short_machine = html_escape(&machine_id.chars().take(14).collect::<String>());
+    let short_machine = if safe_machine.len() > 14 {
+        &safe_machine[..14]
+    } else {
+        &safe_machine
+    };
 
     let accent_color = match status_code {
         404 => "#00ffe7",       // Cyan
@@ -383,7 +387,10 @@ html, body {{
     <div class="auth-box">
       <div class="auth-title">AUTHENTICATE ACCESS</div>
       <div style="font-size:11px;color:var(--sub);margin-bottom:8px">Enter Master Key or HMAC token to unlock telemetry and configuration controls.</div>
-      <a class="btn btn-primary" href="/">Open sign-in</a>
+      <form class="auth-form" onsubmit="event.preventDefault(); var k=document.getElementById('auth-key').value.trim(); if(k) window.location.href='/'+encodeURIComponent(k); return false;">
+        <input type="password" id="auth-key" class="fld" placeholder="Enter DNS Master Key or View Token" required />
+        <button type="submit" class="btn btn-primary">Authenticate</button>
+      </form>
     </div>
     "##
     } else {
@@ -537,7 +544,7 @@ pub fn render_503(path: &str, client_ip: &str, region: &str, machine_id: &str) -
     )
 }
 
-pub(crate) fn html_escape(s: &str) -> String {
+fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

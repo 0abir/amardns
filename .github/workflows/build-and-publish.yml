@@ -3,7 +3,6 @@ name: Build, Publish Docker Image & Release Binary
 on:
   push:
     branches: [ "main" ]
-  pull_request:
   workflow_dispatch:
     inputs:
       patch_revision:
@@ -22,11 +21,12 @@ on:
           - ultimate
 
 concurrency:
-  group: amardns-release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: amardns-release
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
+  packages: write
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -34,7 +34,6 @@ env:
 
 jobs:
   prepare:
-    if: github.event_name != 'pull_request'
     name: Determine Version & Changelog
     runs-on: ubuntu-latest
     outputs:
@@ -151,29 +150,9 @@ jobs:
           name: release-notes
           path: release_notes.md
 
-  validate:
-    name: Validate checkout on ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --all-targets --all-features
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
   build-native:
     name: Build Native ${{ matrix.arch }} (${{ matrix.platform }})
-    needs: [prepare, validate]
-    permissions:
-      contents: read
-      packages: write
+    needs: prepare
     if: needs.prepare.outputs.publish == 'true'
     strategy:
       fail-fast: true
@@ -197,9 +176,24 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.git_ref }}
 
-      - name: Repeat patch tests with serial scheduling
-        if: needs.prepare.outputs.patch == 'true'
-        run: cargo test --locked --all-targets --all-features -- --test-threads=1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Native Quality Gate — Test suite (${{ matrix.arch }})
+        run: |
+          cargo test --locked --all-targets --all-features
+          if [[ "${{ needs.prepare.outputs.patch }}" == true ]]; then
+            cargo test --locked --all-targets --all-features -- --test-threads=1
+          fi
+        env:
+          CARGO_TERM_COLOR: always
+
+      - name: Native Quality Gate — Clippy check (${{ matrix.arch }})
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        env:
+          CARGO_TERM_COLOR: always
 
       - name: Set up Docker Buildx
         if: needs.prepare.outputs.promote_from == ''
@@ -266,9 +260,6 @@ jobs:
   release:
     name: Multi-Arch Manifest & GitHub Release
     needs: [prepare, build-native]
-    permissions:
-      contents: write
-      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -407,6 +398,9 @@ jobs:
           RELEASE_FLAGS=(--latest)
           if [[ "${{ needs.prepare.outputs.patch }}" == true ]]; then
             RELEASE_FLAGS=(--prerelease --latest=false)
+          fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release delete "$VERSION" --yes
           fi
           gh release create "$VERSION" "${RELEASE_ASSETS[@]}" \
             --target "${{ needs.prepare.outputs.git_ref }}" \

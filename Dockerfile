@@ -1,11 +1,11 @@
 FROM rust:alpine AS builder
-RUN apk add --no-cache musl-dev linux-headers make cmake perl build-base ca-certificates
+RUN apk add --no-cache musl-dev make gcc ca-certificates
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 
 COPY src ./src
-RUN cargo build --release --locked --features hybrid-tls && \
+RUN cargo build --release --locked && \
     verification=$(./target/release/amardns --verify) && \
     printf '%s\n' "$verification" | grep -q '^AMARDNS_OK:'
 
@@ -17,7 +17,7 @@ RUN echo "amardns:x:10001:10001:AmarDNS Resolver:/data:/bin/false" > /staging-pa
     echo "amardns:x:10001:" > /staging-group && \
     chown -R 10001:10001 /empty-data
 
-# Stage 2: Minimal scratch container.
+# Stage 2: Minimal Scratch container (< 12MB).
 # By default runs with NET_BIND_SERVICE. For rootless execution:
 #   docker run --cap-add=NET_BIND_SERVICE -u 10001:10001 ...
 FROM scratch

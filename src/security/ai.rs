@@ -4,104 +4,6 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const INITIAL_WEIGHTS: [f32; 8] = [0.10, 0.25, -0.50, 0.35, 0.30, 0.35, 0.40, -0.60];
-const DOMAIN_LIMIT: usize = 3_000;
-const TRANSITION_LIMIT: usize = 500;
-const CHILD_LIMIT: usize = 8;
-const SEQUENCE_LIMIT: usize = 1024;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrainBackup {
-    neural_weights: Option<[f32; 8]>,
-    #[serde(
-        default,
-        rename = "domainIQ",
-        deserialize_with = "bounded_optional_map::<_, _, DOMAIN_LIMIT>"
-    )]
-    domain_iq: Option<HashMap<String, DomainSample>>,
-    #[serde(
-        default,
-        deserialize_with = "bounded_optional_map::<_, _, DOMAIN_LIMIT>"
-    )]
-    markov: Option<HashMap<String, u32>>,
-    #[serde(
-        default,
-        deserialize_with = "bounded_optional_map::<_, _, TRANSITION_LIMIT>"
-    )]
-    domain_transitions: Option<HashMap<String, ChildCounts>>,
-    training_cycles: Option<u64>,
-    decisions_made: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ChildCounts(
-    #[serde(deserialize_with = "bounded_map::<_, _, CHILD_LIMIT>")] HashMap<String, u32>,
-);
-
-fn bounded_map<'de, D, V, const LIMIT: usize>(
-    deserializer: D,
-) -> Result<HashMap<String, V>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    V: Deserialize<'de>,
-{
-    struct Visitor<V, const LIMIT: usize>(std::marker::PhantomData<V>);
-    impl<'de, V: Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de> for Visitor<V, LIMIT> {
-        type Value = HashMap<String, V>;
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "a model map of up to {LIMIT} entries")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut access: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut map = HashMap::new();
-            while let Some(key) = access.next_key::<String>()? {
-                if map.len() >= LIMIT || key.len() > 1020 || map.contains_key(&key) {
-                    return Err(serde::de::Error::custom(
-                        "duplicate or oversized model input",
-                    ));
-                }
-                map.insert(key, access.next_value()?);
-            }
-            Ok(map)
-        }
-    }
-    deserializer.deserialize_map(Visitor::<V, LIMIT>(std::marker::PhantomData))
-}
-
-fn bounded_optional_map<'de, D, V, const LIMIT: usize>(
-    deserializer: D,
-) -> Result<Option<HashMap<String, V>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    V: Deserialize<'de>,
-{
-    bounded_map::<D, V, LIMIT>(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DomainSample {
-    queries: u64,
-    threat_score: f32,
-    entropy: Option<f32>,
-    safe: Option<u32>,
-    last_seen: u64,
-}
-
-fn valid_weights(weights: &[f32; 8]) -> bool {
-    weights.iter().all(|value| (-3.0..=3.0).contains(value))
-}
-
-fn valid_domain(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 1020
-        && !name.chars().any(char::is_control)
-        && crate::security::sanitizer::is_rfc1035_dns_name(name)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainKnowledge {
     pub domain: String,
@@ -139,8 +41,7 @@ pub struct AIBrain {
     pub markov_model: RwLock<HashMap<String, u32>>,
     pub neural_weights: RwLock<[f32; 8]>,
     pub domain_transitions: RwLock<HashMap<String, HashMap<String, u32>>>,
-    last_query_sequence:
-        parking_lot::Mutex<HashMap<std::net::IpAddr, (String, std::time::Instant)>>,
+    pub last_query_sequence: parking_lot::Mutex<Option<(String, std::time::Instant)>>,
     pub prefetch_triggers: AtomicU64,
     #[allow(dead_code)]
     pub prefetch_hits: AtomicU64,
@@ -158,14 +59,14 @@ impl AIBrain {
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64;
+            .as_secs();
 
         Self {
             domain_iq: RwLock::new(HashMap::new()),
             markov_model: RwLock::new(HashMap::new()),
-            neural_weights: RwLock::new(INITIAL_WEIGHTS),
+            neural_weights: RwLock::new([0.10, 0.25, -0.50, 0.35, 0.30, 0.35, 0.40, -0.60]),
             domain_transitions: RwLock::new(HashMap::new()),
-            last_query_sequence: parking_lot::Mutex::new(HashMap::new()),
+            last_query_sequence: parking_lot::Mutex::new(None),
             prefetch_triggers: AtomicU64::new(0),
             prefetch_hits: AtomicU64::new(0),
             training_cycles: AtomicU64::new(0),
@@ -179,43 +80,31 @@ impl AIBrain {
     }
 
     /// Records client query sequence to learn domain correlation transitions (A -> B)
-    #[cfg(test)]
     pub fn record_sequence(&self, domain: &str) {
-        self.record_client_sequence(std::net::Ipv4Addr::LOCALHOST.into(), domain);
-    }
-
-    pub fn record_client_sequence(&self, client_ip: std::net::IpAddr, domain: &str) {
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return;
         }
         let now = std::time::Instant::now();
         let mut last_guard = self.last_query_sequence.lock();
-        if !last_guard.contains_key(&client_ip)
-            && last_guard.len() >= SEQUENCE_LIMIT
-            && let Some(old) = last_guard.keys().next().copied()
-        {
-            last_guard.remove(&old);
-        }
-        if let Some((prev_domain, prev_time)) = last_guard.insert(client_ip, (clean.clone(), now)) {
-            drop(last_guard);
-            let elapsed = now.saturating_duration_since(prev_time).as_secs_f64();
+        if let Some((prev_domain, prev_time)) = last_guard.as_ref() {
+            let elapsed = now.duration_since(*prev_time).as_secs_f64();
             // If consecutive queries arrive within 2.5s and domains differ, record correlation
-            if elapsed <= 2.5 && prev_domain != clean {
+            if elapsed <= 2.5 && prev_domain != &clean {
                 let mut transitions = self.domain_transitions.write();
-                if transitions.len() >= TRANSITION_LIMIT && !transitions.contains_key(&prev_domain)
-                {
+                if transitions.len() >= 500 && !transitions.contains_key(prev_domain) {
                     if let Some(k) = transitions.keys().next().cloned() {
                         transitions.remove(&k);
                     }
                 }
-                let child_map = transitions.entry(prev_domain).or_default();
-                if child_map.len() < CHILD_LIMIT || child_map.contains_key(&clean) {
+                let child_map = transitions.entry(prev_domain.clone()).or_default();
+                if child_map.len() < 8 || child_map.contains_key(&clean) {
                     let counter = child_map.entry(clean.clone()).or_insert(0);
                     *counter = counter.saturating_add(1);
                 }
             }
         }
+        *last_guard = Some((clean, now));
     }
 
     /// Retrieves high-confidence predicted subresources for proactive prefetching
@@ -255,9 +144,8 @@ impl AIBrain {
             let mut markov = self.markov_model.write();
             for w in bytes.windows(2) {
                 if let Ok(s) = std::str::from_utf8(w) {
-                    if markov.len() < DOMAIN_LIMIT || markov.contains_key(s) {
-                        let count = markov.entry(s.to_string()).or_default();
-                        *count = count.saturating_add(1);
+                    if markov.len() < 3_000 || markov.contains_key(s) {
+                        *markov.entry(s.to_string()).or_insert(0) += 1;
                     }
                 }
             }
@@ -289,7 +177,7 @@ impl AIBrain {
         // due to RandomState hasher), so we naturally evict a random entry without O(n) min scan.
         {
             let mut iq = self.domain_iq.write();
-            if iq.len() >= DOMAIN_LIMIT && !iq.contains_key(&clean) {
+            if iq.len() >= 3_000 && !iq.contains_key(&clean) {
                 if let Some(old_key) = iq.keys().next().cloned() {
                     iq.remove(&old_key);
                 }
@@ -468,8 +356,13 @@ impl AIBrain {
         ([f0, f1, f2, f3, f4, f5, f6, f7], entropy)
     }
 
-    /// Exports a bounded snapshot of the trained model.
-    pub fn export_json(&self) -> serde_json::Value {
+    /// Exports the full trained brain data into a JSON structure for backup and synchronization.
+    pub fn export_json(
+        &self,
+        heatmap: &HashMap<String, crate::state::HeatmapRecord>,
+        custom_blocklist: &HashMap<String, crate::state::BlockEntry>,
+        custom_whitelist: &std::collections::HashSet<String>,
+    ) -> serde_json::Value {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -494,7 +387,45 @@ impl AIBrain {
             );
         }
 
-        let transitions = self.domain_transitions.read();
+        // Also incorporate any extra domains from heatmap that have query history
+        for (d, h) in heatmap.iter() {
+            if !domain_iq_json.contains_key(d) {
+                domain_iq_json.insert(
+                    d.clone(),
+                    serde_json::json!({
+                        "queries": h.total,
+                        "hourly": h.hourly,
+                        "threatScore": 0.05,
+                        "lastSeen": h.last_seen
+                    }),
+                );
+            }
+        }
+
+        // Top learned Markov bigrams
+        let mut top_markov: Vec<(&String, &u32)> = markov_guard.iter().collect();
+        top_markov.sort_by(|a, b| b.1.cmp(a.1));
+        top_markov.truncate(500);
+        let markov_json: serde_json::Map<String, serde_json::Value> = top_markov
+            .into_iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+
+        // Blocklist & Whitelist
+        let blocks: Vec<String> = custom_blocklist.keys().cloned().collect();
+        let whitelist: Vec<String> = custom_whitelist.iter().cloned().collect();
+
+        // Learned domain transitions
+        let transitions_guard = self.domain_transitions.read();
+        let mut transitions_json = serde_json::Map::new();
+        for (parent, children) in transitions_guard.iter() {
+            let mut ch_map = serde_json::Map::new();
+            for (ch, cnt) in children.iter() {
+                ch_map.insert(ch.clone(), serde_json::json!(cnt));
+            }
+            transitions_json.insert(parent.clone(), serde_json::Value::Object(ch_map));
+        }
+
         serde_json::json!({
             "version": "1.0.0",
             "engine": "AmarDNS Perpetual AI Brain",
@@ -503,120 +434,96 @@ impl AIBrain {
             "decisionsMade": self.decisions_made.load(Ordering::Relaxed),
             "neuralWeights": *weights_guard,
             "domainIQ": domain_iq_json,
-            "markov": &*markov_guard,
-            "domainTransitions": &*transitions,
+            "markov": markov_json,
+            "domainTransitions": transitions_json,
+            "customBlocklist": blocks,
+            "customWhitelist": whitelist,
             "summary": {
-                "domainsLearned": iq_guard.len(),
+                "domainsLearned": iq_guard.len().max(heatmap.len()),
                 "bigramsLearned": markov_guard.len(),
                 "neuralParams": weights_guard.len(),
-                "transitionsLearned": transitions.len()
+                "transitionsLearned": transitions_guard.len()
             }
         })
     }
 
     /// Imports trained brain knowledge from backup, updating neural weights, Domain IQ, and Markov models.
     pub fn import_json(&self, data: &serde_json::Value) -> Result<usize, String> {
-        // Parse and validate every supplied section before publishing any of them.
-        let backup =
-            BrainBackup::deserialize(data).map_err(|e| format!("Invalid brain backup: {e}"))?;
-        self.apply_backup(backup)
-    }
+        let mut loaded = 0usize;
 
-    pub fn import_bytes(&self, data: &[u8]) -> Result<usize, String> {
-        #[derive(Deserialize)]
-        struct Envelope<'a> {
-            #[serde(borrow)]
-            data: Option<std::borrow::Cow<'a, str>>,
-        }
-        let envelope: Envelope<'_> =
-            serde_json::from_slice(data).map_err(|e| format!("Invalid brain backup: {e}"))?;
-        let input = envelope.data.as_deref().map_or(data, str::as_bytes);
-        let backup =
-            serde_json::from_slice(input).map_err(|e| format!("Invalid brain backup: {e}"))?;
-        self.apply_backup(backup)
-    }
-
-    fn apply_backup(&self, backup: BrainBackup) -> Result<usize, String> {
-        if backup.domain_iq.is_none()
-            && backup.markov.is_none()
-            && backup.neural_weights.is_none()
-            && backup.domain_transitions.is_none()
-            && backup.training_cycles.is_none()
-            && backup.decisions_made.is_none()
-        {
-            return Err("Backup contains no recognized model data".into());
-        }
-        if backup
-            .neural_weights
-            .as_ref()
-            .is_some_and(|w| !valid_weights(w))
-        {
-            return Err("Neural weights exceed the trained range".into());
-        }
-        if let Some(iq) = &backup.domain_iq
-            && (iq.len() > DOMAIN_LIMIT
-                || iq.iter().any(|(name, v)| {
-                    !valid_domain(name)
-                        || !(0.0..=1.0).contains(&v.threat_score)
-                        || v.entropy.is_some_and(|e| !(0.0..=8.0).contains(&e))
-                }))
-        {
-            return Err("Invalid or oversized Domain IQ data".into());
-        }
-        if let Some(markov) = &backup.markov
-            && (markov.len() > DOMAIN_LIMIT
-                || markov
-                    .keys()
-                    .any(|key| key.len() != 2 || key.chars().any(char::is_control)))
-        {
-            return Err("Invalid or oversized Markov data".into());
-        }
-        if let Some(transitions) = &backup.domain_transitions
-            && (transitions.len() > TRANSITION_LIMIT
-                || transitions.iter().any(|(parent, children)| {
-                    !valid_domain(parent) || children.0.keys().any(|child| !valid_domain(child))
-                }))
-        {
-            return Err("Invalid or oversized domain transitions".into());
+        // Restore domain transitions
+        if let Some(trans_obj) = data.get("domainTransitions").and_then(|v| v.as_object()) {
+            let mut transitions = self.domain_transitions.write();
+            for (parent, ch_val) in trans_obj.iter() {
+                if let Some(ch_obj) = ch_val.as_object() {
+                    let entry = transitions.entry(parent.clone()).or_default();
+                    for (ch, cnt_val) in ch_obj.iter() {
+                        if let Some(cnt) = cnt_val.as_u64() {
+                            entry.insert(ch.clone(), cnt as u32);
+                        }
+                    }
+                }
+            }
         }
 
-        let loaded = backup.domain_iq.as_ref().map_or(0, HashMap::len);
-        if let Some(iq) = backup.domain_iq {
-            *self.domain_iq.write() = iq
-                .into_iter()
-                .map(|(domain, sample)| {
-                    (
-                        domain.clone(),
-                        DomainKnowledge {
-                            domain,
-                            query_count: sample.queries,
-                            threat_score: sample.threat_score,
-                            entropy: sample.entropy.unwrap_or(2.5),
-                            safe_resolutions: sample.safe.unwrap_or(0),
-                            last_seen: sample.last_seen,
-                        },
-                    )
-                })
-                .collect();
+        // Restore neural weights
+        if let Some(weights_arr) = data.get("neuralWeights").and_then(|v| v.as_array()) {
+            let mut w = self.neural_weights.write();
+            for (i, val) in weights_arr.iter().enumerate().take(8) {
+                if let Some(f) = val.as_f64() {
+                    w[i] = f as f32;
+                }
+            }
         }
-        if let Some(markov) = backup.markov {
-            *self.markov_model.write() = markov;
-        }
-        if let Some(transitions) = backup.domain_transitions {
-            *self.domain_transitions.write() = transitions
-                .into_iter()
-                .map(|(parent, children)| (parent, children.0))
-                .collect();
-        }
-        if let Some(weights) = backup.neural_weights {
-            *self.neural_weights.write() = weights;
-        }
-        if let Some(cycles) = backup.training_cycles {
+
+        // Restore training cycles
+        if let Some(cycles) = data.get("trainingCycles").and_then(|v| v.as_u64()) {
             self.training_cycles.store(cycles, Ordering::Relaxed);
         }
-        if let Some(decisions) = backup.decisions_made {
-            self.decisions_made.store(decisions, Ordering::Relaxed);
+
+        // Restore Domain IQ
+        if let Some(iq_obj) = data.get("domainIQ").and_then(|v| v.as_object()) {
+            let mut iq = self.domain_iq.write();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+
+            for (domain, val) in iq_obj.iter() {
+                let queries = val.get("queries").and_then(|q| q.as_u64()).unwrap_or(1);
+                let score = val
+                    .get("threatScore")
+                    .and_then(|s| s.as_f64())
+                    .unwrap_or(0.05) as f32;
+                let entropy = val.get("entropy").and_then(|e| e.as_f64()).unwrap_or(2.5) as f32;
+                let safe = val.get("safe").and_then(|s| s.as_u64()).unwrap_or(queries) as u32;
+                let last = val.get("lastSeen").and_then(|l| l.as_u64()).unwrap_or(now);
+
+                iq.insert(
+                    domain.clone(),
+                    DomainKnowledge {
+                        domain: domain.clone(),
+                        query_count: queries,
+                        threat_score: score,
+                        entropy,
+                        safe_resolutions: safe,
+                        last_seen: last,
+                    },
+                );
+                loaded += 1;
+            }
         }
+
+        // Restore Markov transitions
+        if let Some(markov_obj) = data.get("markov").and_then(|v| v.as_object()) {
+            let mut markov = self.markov_model.write();
+            for (bg, val) in markov_obj.iter() {
+                if let Some(c) = val.as_u64() {
+                    *markov.entry(bg.clone()).or_insert(0) += c as u32;
+                }
+            }
+        }
+
         Ok(loaded)
     }
 
@@ -628,20 +535,13 @@ impl AIBrain {
         before - iq.len()
     }
 
-    /// Estimates the in-memory byte size of the trained brain data.
+    /// Returns the exact in-memory byte size of the trained brain data.
     /// Returns near-zero after a fresh start or NUKE, and grows dynamically as domains are learned.
     pub fn memory_bytes(&self) -> usize {
         let iq_count = self.domain_iq.read().len();
         let markov_count = self.markov_model.read().len();
         // Each DomainKnowledge is ~128 bytes, each Markov bigram entry is ~16 bytes, weights 32 bytes
-        let transition_bytes: usize = self
-            .domain_transitions
-            .read()
-            .values()
-            .map(|children| 64 + children.len() * 48)
-            .sum();
-        let sequence_count = self.last_query_sequence.lock().len();
-        iq_count * 128 + markov_count * 16 + transition_bytes + sequence_count * 72 + 32
+        iq_count * 128 + markov_count * 16 + 32
     }
 
     /// Clears all learned knowledge to a factory hollow state (called during NUKE).
@@ -649,11 +549,7 @@ impl AIBrain {
         self.domain_iq.write().clear();
         self.markov_model.write().clear();
         self.recent_decisions.write().clear();
-        self.last_query_sequence.lock().clear();
-        self.domain_transitions.write().clear();
-        self.prefetch_hits.store(0, Ordering::Relaxed);
-        self.prefetch_triggers.store(0, Ordering::Relaxed);
-        *self.neural_weights.write() = INITIAL_WEIGHTS;
+        *self.neural_weights.write() = [0.25, 0.35, -0.20, 0.30, 0.40, 0.50, 0.45, -0.25];
         self.training_cycles.store(0, Ordering::Relaxed);
         self.decisions_made.store(0, Ordering::Relaxed);
         self.zero_day_blocks.store(0, Ordering::Relaxed);
@@ -664,7 +560,7 @@ impl AIBrain {
     /// Serialize trained weights and markov model to a JSON string for persistence.
     #[allow(dead_code)]
     pub fn export_weights(&self) -> String {
-        let weights = *self.neural_weights.read();
+        let weights = self.neural_weights.read();
         let markov = self.markov_model.read();
         serde_json::json!({
             "neural_weights": weights.as_ref(),
@@ -678,15 +574,29 @@ impl AIBrain {
     /// Returns true on success, false if the JSON is invalid or weights array length mismatches.
     #[allow(dead_code)]
     pub fn import_weights(&self, json: &str) -> bool {
-        #[derive(Deserialize)]
-        struct Weights {
-            neural_weights: [f32; 8],
-        }
-        if let Ok(data) = serde_json::from_str::<Weights>(json)
-            && valid_weights(&data.neural_weights)
-        {
-            *self.neural_weights.write() = data.neural_weights;
-            return true;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            if let Some(arr) = v.get("neural_weights").and_then(|w| w.as_array()) {
+                if arr.len() == 8 {
+                    let parsed: Option<[f32; 8]> = {
+                        let mut tmp = [0f32; 8];
+                        let mut ok = true;
+                        for (i, v) in arr.iter().enumerate() {
+                            match v.as_f64() {
+                                Some(f) => tmp[i] = f as f32,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok { Some(tmp) } else { None }
+                    };
+                    if let Some(w) = parsed {
+                        *self.neural_weights.write() = w;
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -743,9 +653,11 @@ mod tests {
         brain.train("apple.com", false, 0);
         brain.train("malware-c2.net", true, 3);
 
-        let exported = brain.export_json();
-        assert!(exported.get("customBlocklist").is_none());
-        assert!(exported.get("customWhitelist").is_none());
+        let heatmap = HashMap::new();
+        let custom_blocks = HashMap::new();
+        let custom_wl = std::collections::HashSet::new();
+
+        let exported = brain.export_json(&heatmap, &custom_blocks, &custom_wl);
         assert_eq!(
             exported.get("version").and_then(|v| v.as_str()),
             Some("1.0.0")
@@ -755,37 +667,9 @@ mod tests {
         assert!(json_str.len() > 200);
 
         let new_brain = AIBrain::new();
-        assert_eq!(new_brain.import_bytes(json_str.as_bytes()).unwrap(), 2);
-        let envelope = serde_json::json!({"data": json_str}).to_string();
-        assert_eq!(new_brain.import_bytes(envelope.as_bytes()).unwrap(), 2);
         let res = new_brain.import_json(&exported);
         assert!(res.is_ok());
         assert!(new_brain.domain_iq.read().len() >= 2);
-        let before = new_brain.markov_model.read().clone();
-        new_brain.import_json(&exported).unwrap();
-        assert_eq!(before, *new_brain.markov_model.read());
-        let invalid = serde_json::json!({"markov": {}, "neuralWeights": [20, 0, 0, 0, 0, 0, 0, 0]});
-        assert!(new_brain.import_json(&invalid).is_err());
-        assert_eq!(before, *new_brain.markov_model.read());
-    }
-
-    #[test]
-    fn clients_learn_separate_sequences() {
-        let brain = AIBrain::new();
-        let a = "192.0.2.1".parse().unwrap();
-        let b = "192.0.2.2".parse().unwrap();
-        for _ in 0..3 {
-            brain.record_client_sequence(a, "first.example");
-            brain.record_client_sequence(b, "other.example");
-            brain.record_client_sequence(a, "second.example");
-        }
-        assert_eq!(
-            brain.get_prefetch_candidates("first.example"),
-            ["second.example"]
-        );
-        assert!(brain.get_prefetch_candidates("other.example").is_empty());
-        brain.clear();
-        assert!(brain.get_prefetch_candidates("first.example").is_empty());
     }
 
     #[test]

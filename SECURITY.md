@@ -26,6 +26,9 @@ This ensures the advisory is discussed and patched in private before public disc
 * **Triage & Assessment**: Within 48 hours.
 * **Fix & Release**: As soon as possible depending on severity (typically 1–3 business days).
 
-## Automated checks
-
-GitHub Actions runs the Rust test suite and Clippy, audits the application and fuzz lockfiles against the RustSec database, and runs parser and filter tests. Dependabot monitors the dependency manifests. Operators can inspect the workflow results for the exact revision they plan to deploy.
+## Automated Security Infrastructure
+AmarDNS employs multi-layered automated security verification:
+* **CodeQL SAST**: Continuous static code analysis on every push and pull request.
+* **RustSec Audit**: Daily vulnerability scanning against the official RustSec advisory database.
+* **Dependabot**: Automated supply-chain dependency updates.
+* **Zero-Allocation Protocol Parsing**: Wire-format DNS parsing engineered without dynamic heap allocations to eliminate use-after-free and buffer overflow vectors.

@@ -17,7 +17,7 @@ pub struct SafeBrowsingClient {
 
 impl SafeBrowsingClient {
     pub fn new(keys: Vec<String>) -> Self {
-        let http_client = crate::http_client::builder()
+        let http_client = Client::builder()
             .timeout(Duration::from_millis(3500))
             .connect_timeout(Duration::from_millis(2000))
             .pool_idle_timeout(Duration::from_secs(60))
@@ -139,11 +139,7 @@ impl SafeBrowsingClient {
                         continue;
                     }
 
-                    if let Some(body) = crate::http_client::bounded_text(resp, 64 * 1024)
-                        .await
-                        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-                        .filter(Value::is_object)
-                    {
+                    if let Ok(body) = resp.json::<Value>().await {
                         if let Some(matches) = body.get("matches").and_then(|m| m.as_array()) {
                             if !matches.is_empty() {
                                 let threat_type = matches[0]

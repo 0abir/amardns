@@ -39,7 +39,13 @@ impl ScheduleRule {
 
     /// Returns true if the domain matches this rule's pattern (exact or suffix wildcard).
     pub fn matches_domain(&self, domain: &str) -> bool {
-        crate::state::domain_matches_pattern(&self.domain_pattern, domain)
+        let pat = self
+            .domain_pattern
+            .trim_start_matches('*')
+            .trim_start_matches('.');
+        let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+        let pat_lower = pat.to_ascii_lowercase();
+        clean == pat_lower || clean.ends_with(&format!(".{}", pat_lower))
     }
 }
 

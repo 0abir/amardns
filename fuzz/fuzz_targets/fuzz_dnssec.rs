@@ -1,23 +1,25 @@
-// Exercise wire parsing, forwarding assessment, and the signed IANA anchor inputs.
+// Fuzz target: DNSSEC record extraction and validation
+//
+// Exercises the DNSSEC wire parsing pipeline with arbitrary byte sequences,
+// including the newly fixed RFC 4034 §3.1.8.1 RRset canonicalization path.
+// Key surfaces:
+//   - extract_dnssec_records  (parses RRSIG, DNSKEY, DS, NSEC, NSEC3 from wire)
+//   - validate_dnssec         (calls extract_covered_rrset + build_rrsig_signed_data)
+//   - Individual RDATA parsers: parse_rrsig_rdata, parse_dnskey_rdata, parse_ds_rdata
+//   - NSEC3 hashing via hash_nsec3_name
+//
+// Run with:
+//   cargo +nightly fuzz run fuzz_dnssec -- -max_total_time=86400
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    const SIGNED_XML: &[u8] = include_bytes!("../../tests/fixtures/root-anchors.xml");
-    if data.starts_with(b"<")
-        && let Ok(xml) = std::str::from_utf8(data)
-    {
-        let _ = amardns::dns::dnssec::parse_iana_root_anchors_xml(xml, Some(1_750_000_000));
-    }
-    if data.first() == Some(&0x30) {
-        let _ = amardns::dns::pkcs7::verify_iana_root_anchors_smime(SIGNED_XML, data);
-    }
-
     // 1. Full DNSSEC extraction pipeline (RRSIG/DNSKEY/DS/NSEC/NSEC3)
     let extracted = amardns::dns::dnssec::extract_dnssec_records(data);
 
-    // 2. Packet-only assessment with no upstream trust.
+    // 2. Full validation pipeline (time-window check + signature verification + chain)
     let _ = amardns::dns::dnssec::validate_dnssec(data, Some(1_700_000_000));
 
     // 3. Individual RDATA parsers

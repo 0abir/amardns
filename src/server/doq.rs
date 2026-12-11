@@ -5,10 +5,11 @@
 
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, VarInt};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::dns::parser::build_servfail_response;
 use crate::state::AppState;
@@ -28,18 +29,26 @@ pub fn create_doq_quinn_config(
     transport.max_idle_timeout(Some(
         VarInt::from_u32(DOQ_IDLE_TIMEOUT.as_millis() as u32).into(),
     ));
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(32));
-    transport.stream_receive_window(VarInt::from_u32(65537));
-    transport.receive_window(VarInt::from_u32(128 * 1024));
-    transport.send_window(128 * 1024);
-    transport.datagram_receive_buffer_size(None);
-    transport.max_concurrent_uni_streams(0u32.into());
-    server_config
-        .max_incoming(128)
-        .incoming_buffer_size(16384)
-        .incoming_buffer_size_total(512 * 1024);
+    // Enable keepalive pings to maintain NAT bindings across mobile networks
+    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    // Allow up to 256 concurrent bidirectional streams per QUIC connection
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
+
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)
+}
+
+fn resolve_socket_addr(host: &str, port: u16) -> SocketAddr {
+    use std::net::ToSocketAddrs;
+    if let Ok(mut addrs) = format!("{}:{}", host, port).to_socket_addrs() {
+        if let Some(addr) = addrs.next() {
+            return addr;
+        }
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, port);
+    }
+    SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port)
 }
 
 /// Spawns the DoQ (RFC 9250) listener on UDP port 853.
@@ -48,27 +57,46 @@ pub async fn start_doq_server(
     bind_host: &str,
     port: u16,
     rustls_config: Arc<tokio_rustls::rustls::ServerConfig>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = create_doq_quinn_config(rustls_config)?;
-    let endpoint = super::bind_quic_endpoint(bind_host, port, config)?;
-    serve_doq(state, endpoint, shutdown_rx).await
-}
-
-pub async fn serve_doq(
-    state: Arc<AppState>,
-    endpoint: Endpoint,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let bind_addr = endpoint.local_addr()?;
+    let quinn_config = create_doq_quinn_config(rustls_config)?;
+
+    let bind_addr = resolve_socket_addr(bind_host, port);
+
+    // Create dual-stack socket with SO_REUSEADDR and standard buffers
+    let domain = if bind_addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+
+    if bind_addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    let _ = socket.set_reuse_address(true);
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    let _ = socket.set_reuse_port(true);
+    let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(8 * 1024 * 1024);
+    #[cfg(unix)]
+    let _ = socket.set_tos_v4(0xB8);
+    socket.set_nonblocking(true)?;
+    socket.bind(&socket2::SockAddr::from(bind_addr))?;
+
+    let std_socket: std::net::UdpSocket = socket.into();
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(quinn_config),
+        std_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+
     info!(
         "[doq] AmarDNS DoQ server listening on udp://{} (RFC 9250, ALPN: doq)",
         bind_addr
     );
-    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(state.config.connection_limit()));
-    let streams = Arc::new(tokio::sync::Semaphore::new(
-        state.config.connection_limit() * 2,
-    ));
+    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(1024));
 
     loop {
         tokio::select! {
@@ -78,17 +106,16 @@ pub async fn serve_doq(
                         let permit = match conn_limiter.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
-                                incoming.refuse();
+                                warn!("[doq] Max concurrent DoQ connections (1024) reached; shedding incoming connection");
                                 continue;
                             }
                         };
                         let state = state.clone();
-                        let streams = streams.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             match incoming.await {
                                 Ok(conn) => {
-                                    handle_doq_connection(state, conn, streams).await;
+                                    handle_doq_connection(state, conn).await;
                                 }
                                 Err(e) => {
                                     debug!("[doq] Handshake failed: {}", e);
@@ -100,7 +127,7 @@ pub async fn serve_doq(
                 }
             }
             changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+                if changed.is_ok() && *shutdown_rx.borrow() {
                     info!("[doq] Shutting down DoQ listener gracefully...");
                     endpoint.close(0u32.into(), b"server shutdown");
                     break;
@@ -115,12 +142,8 @@ pub async fn serve_doq(
 }
 
 /// Handles a single established QUIC connection for DoQ.
-async fn handle_doq_connection(
-    state: Arc<AppState>,
-    conn: quinn::Connection,
-    streams: Arc<tokio::sync::Semaphore>,
-) {
-    let client_ip = conn.remote_address().ip().to_canonical();
+async fn handle_doq_connection(state: Arc<AppState>, conn: quinn::Connection) {
+    let client_ip = conn.remote_address().ip();
     // Extract SNI from Quinn QUIC handshake
     let sni = conn
         .handshake_data()
@@ -133,24 +156,17 @@ async fn handle_doq_connection(
 
     // Connection-level rate limit check with device identity
     if !state.check_rate_limit(client_ip, dev_tag.as_deref()) {
-        conn.close(0x04u32.into(), b"rate limit exceeded");
+        conn.close(0x01u32.into(), b"rate limit exceeded");
         return;
     }
 
     loop {
         match conn.accept_bi().await {
-            Ok((mut send, mut recv)) => {
-                let Ok(permit) = streams.clone().try_acquire_owned() else {
-                    let _ = recv.stop(0x04u32.into());
-                    let _ = send.reset(0x04u32.into());
-                    continue;
-                };
-                let conn = conn.clone();
+            Ok((send, recv)) => {
                 let state_c = state.clone();
                 let dev_tag_c = dev_tag.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_doq_stream(state_c, send, recv, conn, dev_tag_c).await;
+                    handle_doq_stream(state_c, send, recv, client_ip, dev_tag_c).await;
                 });
             }
             Err(quinn::ConnectionError::ApplicationClosed { .. })
@@ -172,17 +188,15 @@ async fn handle_doq_stream(
     state: Arc<AppState>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    conn: quinn::Connection,
+    client_ip: std::net::IpAddr,
     dev_tag: Option<String>,
 ) {
-    let client_ip = conn.remote_address().ip().to_canonical();
     // Read 2-octet length prefix in network byte order
     let mut len_buf = [0u8; 2];
     let read_res = tokio::time::timeout(DOQ_READ_TIMEOUT, recv.read_exact(&mut len_buf)).await;
     match read_res {
         Ok(Ok(())) => {}
         Ok(Err(quinn::ReadExactError::FinishedEarly(_))) => {
-            conn.close(0x02u32.into(), b"incomplete DoQ message");
             return;
         }
         Ok(Err(e)) => {
@@ -196,48 +210,30 @@ async fn handle_doq_stream(
     }
 
     let msg_len = u16::from_be_bytes(len_buf) as usize;
-    if msg_len < 12 {
-        conn.close(0x02u32.into(), b"invalid DNS message length");
+    if msg_len == 0 || msg_len > 4096 {
+        debug!("[doq] Invalid message length: {}", msg_len);
         return;
     }
 
     let mut query = vec![0u8; msg_len];
     let body_res = tokio::time::timeout(DOQ_READ_TIMEOUT, recv.read_exact(&mut query)).await;
-    if matches!(body_res, Ok(Err(quinn::ReadExactError::FinishedEarly(_)))) {
-        conn.close(0x02u32.into(), b"incomplete DoQ message");
-        return;
-    }
     if !matches!(body_res, Ok(Ok(_))) {
         debug!("[doq] Stream read query body error");
         return;
-    }
-
-    if query[..2] != [0, 0]
-        || query[2] & 0x80 != 0
-        || crate::dns::parser::edns_option(&query, 11).is_ok_and(|opt| opt.is_some())
-    {
-        conn.close(0x02u32.into(), b"invalid DoQ question");
-        return;
-    }
-    // Each stream carries exactly one query followed by FIN.
-    let mut tail = [0; 1];
-    match tokio::time::timeout(DOQ_READ_TIMEOUT, recv.read(&mut tail)).await {
-        Ok(Ok(None)) => {}
-        Ok(Ok(Some(_))) => {
-            conn.close(0x02u32.into(), b"more than one DoQ message on stream");
-            return;
-        }
-        _ => return,
     }
 
     // Per-query rate limit check
     let resp_bytes = if !state.check_rate_limit(client_ip, dev_tag.as_deref()) {
         build_servfail_response(&query)
     } else {
-        tokio::select! {
-            response = crate::server::doh::process_dns_wire_packet(state.clone(), &query, client_ip, dev_tag.as_deref(), "DoQ") => response,
-            _ = send.stopped() => return,
-        }
+        crate::server::doh::process_dns_wire_packet(
+            state.clone(),
+            &query,
+            client_ip,
+            dev_tag.as_deref(),
+            "DoQ",
+        )
+        .await
     };
 
     // Write 2-octet length prefix followed by response packet

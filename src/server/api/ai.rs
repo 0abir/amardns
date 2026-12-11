@@ -55,6 +55,7 @@ pub async fn handle_get_ai_brain(
             .into_response();
     }
 
+    let reqs = state.metrics.requests.load(Ordering::Relaxed);
     let brain_cycles = state.brain.training_cycles.load(Ordering::Relaxed);
     let domain_iq_size = state.brain.domain_iq.read().len();
     let markov_size = state.brain.markov_model.read().len();
@@ -69,43 +70,68 @@ pub async fn handle_get_ai_brain(
 
     // Measure live inference speed on this server
     let t0 = std::time::Instant::now();
-    state.brain.evaluate_internal("telemetry.probe.internal");
-    let actual_inference_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (_sample_feats, _sample_ent) = state.brain.extract_features("telemetry.probe.internal");
+    let (_sample_score, _sample_verdict) =
+        state.brain.evaluate_internal("telemetry.probe.internal");
+    let actual_inference_ms = ((t0.elapsed().as_nanos() as f64) / 1_000_000.0).max(0.001);
 
-    let percent = |queries: u64, blocked: u64| {
-        (queries > 0).then(|| {
-            (1000.0 * queries.saturating_sub(blocked) as f64 / queries as f64).round() / 10.0
-        })
+    let total_threats = zero_day_blocks + typo_blocks;
+    let utility_score = if reqs > 0 {
+        let safe_ratio = (reqs.saturating_sub(total_threats) as f64) / (reqs as f64);
+        (safe_ratio * 100.0).clamp(0.0, 100.0)
+    } else {
+        100.0
     };
-    let current_hour = std::time::SystemTime::now()
+
+    let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-        / 3600;
+        .as_secs();
+
+    // Generate 8 chronological time slices ending at current hour from real heatmap telemetry
+    let current_hour = ((now_sec / 3600) % 24) as usize;
     let mut hourly_totals = [0u64; 24];
     let mut chart_points = Vec::with_capacity(8);
-    let unblocked_percent;
     {
-        let logs = state.recent_queries.read();
-        unblocked_percent = percent(
-            logs.len() as u64,
-            logs.iter().filter(|log| log.status == "BLOCKED").count() as u64,
-        );
-        for offset in (0..8).rev() {
-            let hour = current_hour.saturating_sub(offset);
-            let mut domains = std::collections::HashSet::new();
-            let mut queries = 0;
-            let mut blocked = 0;
-            for log in logs.iter().filter(|log| log.t / 3_600_000 == hour) {
-                queries += 1;
-                blocked += u64::from(log.status == "BLOCKED");
-                domains.insert(&log.domain);
+        let guard = state.heatmap.read();
+        for rec in guard.values() {
+            for (h, total) in hourly_totals.iter_mut().enumerate() {
+                *total = total.saturating_add(rec.hourly[h] as u64);
             }
-            hourly_totals[(hour % 24) as usize] = queries;
-            chart_points.push(serde_json::json!({"label": format!("{:02}:00", hour % 24), "queries": queries,
-                "unblockedPercent": percent(queries, blocked), "domains": domains.len(), "threats": blocked, "hour": hour % 24}));
+        }
+        for i in 0..8 {
+            let h = (current_hour + 24 - 7 + i) % 24;
+            let label = format!("{:02}:00", h);
+            let queries = hourly_totals[h];
+            let hour_unique_domains = guard.iter().filter(|(_, rec)| rec.hourly[h] > 0).count();
+            let hour_threats: u64 = guard
+                .iter()
+                .filter(|(d, rec)| rec.hourly[h] > 0 && state.is_domain_blocked(d))
+                .map(|(_, rec)| rec.hourly[h] as u64)
+                .sum();
+            let slice_acc = if queries > 0 {
+                let safe_q = queries.saturating_sub(hour_threats);
+                ((safe_q as f64 / queries as f64) * 100.0).clamp(0.0, 100.0)
+            } else if reqs > 0 {
+                utility_score
+            } else {
+                100.0
+            };
+
+            chart_points.push(serde_json::json!({
+                "label": label,
+                "queries": queries,
+                "accuracy": (slice_acc * 10.0).round() / 10.0,
+                "domains": hour_unique_domains,
+                "domainsProfiled": hour_unique_domains,
+                "threats": hour_threats,
+                "threatsBlocked": hour_threats,
+                "trainingEpochs": if queries > 0 { queries } else { 0 },
+                "hour": h
+            }));
         }
     }
+
     let avg_upstream_lat: u32 = {
         let snaps = state.upstreams.snapshot();
         let lats: Vec<u32> = snaps
@@ -140,8 +166,8 @@ pub async fn handle_get_ai_brain(
             "negCacheHits": neg_cache_hits,
             "negCacheSize": neg_cache_size,
             "inferenceSpeedMs": (actual_inference_ms * 1000.0).round() / 1000.0,
-            "unblockedQueryPercent": unblocked_percent,
-            "averageUpstreamLatencyMs": avg_upstream_lat,
+            "utilityScore": (utility_score * 10.0).round() / 10.0,
+            "latencySavedMs": avg_upstream_lat,
             "memoryBytes": memory_bytes,
             "memoryKB": (memory_bytes as f64 / 1024.0).round(),
             "neuralWeights": neural_weights,
@@ -173,8 +199,12 @@ pub async fn ai_export(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         )
             .into_response();
     }
-    let export_val = state.brain.export_json();
-    let data = serde_json::to_string(&export_val).unwrap_or_else(|_| "{}".to_string());
+    let export_val = state.brain.export_json(
+        &state.heatmap.read(),
+        &state.custom_blocklist.read(),
+        &state.custom_whitelist.read(),
+    );
+    let data = serde_json::to_string_pretty(&export_val).unwrap_or_else(|_| "{}".to_string());
     Json(serde_json::json!({
         "ok": true,
         "chunked": false,
@@ -196,8 +226,12 @@ pub async fn ai_export_key(
         )
             .into_response();
     }
-    let export_val = state.brain.export_json();
-    let data = serde_json::to_string(&export_val).unwrap_or_else(|_| "{}".to_string());
+    let export_val = state.brain.export_json(
+        &state.heatmap.read(),
+        &state.custom_blocklist.read(),
+        &state.custom_whitelist.read(),
+    );
+    let data = serde_json::to_string_pretty(&export_val).unwrap_or_else(|_| "{}".to_string());
     Json(serde_json::json!({
         "ok": true,
         "chunked": false,
@@ -208,89 +242,62 @@ pub async fn ai_export_key(
 
 pub async fn ai_import(
     State(state): State<Arc<AppState>>,
-    req: axum::extract::Request,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    handle_ai_import(state, None, req).await
+    let auth = check_auth(&state, None, &headers, "/api/ai/import");
+    if !auth.is_admin() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Admin authorization required" })),
+        )
+            .into_response();
+    }
+    let raw_data = if let Some(d) = payload.get("data").and_then(|v| v.as_str()) {
+        serde_json::from_str::<serde_json::Value>(d).unwrap_or(payload)
+    } else {
+        payload
+    };
+    match state.brain.import_json(&raw_data) {
+        Ok(count) => {
+            state.log_action(
+                "ai_brain_imported",
+                &format!("Restored {} domains into AI brain", count),
+            );
+            Json(serde_json::json!({ "ok": true, "restored": count })).into_response()
+        }
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })).into_response(),
+    }
 }
 
 pub async fn ai_import_key(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
-    req: axum::extract::Request,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    handle_ai_import(state, Some(&key), req).await
-}
-
-async fn handle_ai_import(
-    state: Arc<AppState>,
-    key: Option<&str>,
-    req: axum::extract::Request,
-) -> Response {
-    if !check_auth(&state, key, req.headers(), "/api/ai/import").is_admin() {
+    let auth = check_auth(&state, Some(&key), &headers, "/api/ai/import");
+    if !auth.is_admin() {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"ok": false, "error":"Admin authorization required"})),
+            Json(serde_json::json!({ "ok": false, "error": "Admin authorization required" })),
         )
             .into_response();
     }
-    let json = req
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| {
-            let media = media.trim().to_ascii_lowercase();
-            media == "application/json"
-                || (media.starts_with("application/") && media.ends_with("+json"))
-        });
-    if !json {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    }
-    static IMPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let Ok(permit) = IMPORT.try_acquire() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok":false,"error":"An import is in progress"})),
-        )
-            .into_response();
+    let raw_data = if let Some(d) = payload.get("data").and_then(|v| v.as_str()) {
+        serde_json::from_str::<serde_json::Value>(d).unwrap_or(payload)
+    } else {
+        payload
     };
-    const IMPORT_LIMIT: usize = 16 * 1024 * 1024;
-    let body = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        axum::body::to_bytes(req.into_body(), IMPORT_LIMIT),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(
-                serde_json::json!({"ok": false, "error":"Cannot read backup within 16 MiB limit"}),
-            ),
-        )
-            .into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
-    };
-    let worker = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        worker.brain.import_bytes(&body)
-    })
-    .await;
-    match result {
-        Ok(Ok(count)) => {
+    match state.brain.import_json(&raw_data) {
+        Ok(count) => {
             state.log_action(
                 "ai_brain_imported",
-                &format!("Restored {count} domains into AI brain"),
+                &format!("Restored {} domains into AI brain", count),
             );
-            Json(serde_json::json!({"ok": true, "restored": count})).into_response()
+            Json(serde_json::json!({ "ok": true, "restored": count })).into_response()
         }
-        Ok(Err(error)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok":false,"error":error})),
-        )
-            .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })).into_response(),
     }
 }
 

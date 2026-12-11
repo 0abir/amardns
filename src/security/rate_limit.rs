@@ -16,9 +16,11 @@
 //       2. Per-IP ceiling bucket — 500 tokens cap, 200 tok/s refill (entire IP/NAT)
 //     A request is denied if either bucket is exhausted.
 //
-//   • Only loopback is exempt. LAN and proxy-addressed clients share the same bounds.
+//   • Private / internal IP exemption — loopback, RFC-1918, and Fly.io fdaa::/16
+//     addresses are ALWAYS allowed (return true immediately).
 //
-//   • Fixed admission limits per shard and periodic pruning of idle buckets.
+//   • Automatic pruning — when the identity-bucket map exceeds 50 000 entries,
+//     entries idle for >120 seconds are evicted to bound memory.
 //
 //   • Thread-safe via `parking_lot::Mutex` (no poisoning, faster than std::Mutex).
 //
@@ -47,21 +49,19 @@ struct IdentityKey {
     device_id: Option<String>,
 }
 
-/// Normalize client-supplied labels before using them in rate limits or telemetry.
-pub fn device_label(value: &str) -> Option<&str> {
-    let value = value.trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return None;
-    }
-    Some(&value[..value.floor_char_boundary(64)])
-}
-
 impl IdentityKey {
     #[inline]
     fn new(ip: IpAddr, device_id: Option<&str>) -> Self {
         Self {
             ip: ip.to_canonical(),
-            device_id: device_id.and_then(device_label).map(str::to_owned),
+            device_id: device_id.map(|d| {
+                let trimmed = d.trim();
+                if trimmed.len() > 64 {
+                    trimmed[..64].to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }),
         }
     }
 }
@@ -96,7 +96,7 @@ impl TokenBucket {
     fn try_consume(&mut self, now: Instant) -> bool {
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.refill_rate).min(self.capacity);
-        self.last_refill = now.max(self.last_refill);
+        self.last_refill = now;
 
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -150,9 +150,6 @@ struct IpCeilingMap {
 }
 
 const STRIPE_COUNT: usize = 32;
-// Fixed per-shard limits bound retained client strings and hash table allocation.
-const MAX_IDENTITIES_PER_STRIPE: usize = 512;
-const MAX_IPS_PER_STRIPE: usize = 256;
 
 #[inline]
 fn stripe_for_identity(key: &IdentityKey) -> usize {
@@ -250,50 +247,50 @@ impl RateLimiter {
     ///
     /// Returns `true` if both the per-identity and per-IP ceiling buckets have
     /// at least one token; `false` (and increments [`blocked_count`]) otherwise.
-    /// Loopback clients are exempt.
+    /// Private/loopback/Fly.io-internal addresses are always allowed.
     pub fn check_with_identity(&self, ip: IpAddr, device_id: Option<&str>) -> bool {
-        // Do not create buckets for local process calls.
+        // ── 1. Private / internal IP exemption ──────────────────────────────
         if is_exempt(ip) {
             return true;
         }
 
         let now = Instant::now();
-        let cfg = &self.config;
-        let ip = ip.to_canonical();
-        let ceiling_ok = {
-            let mut stripe = self.ip_ceiling_stripes[stripe_for_ip(ip)].lock();
-            if stripe.buckets.len() >= MAX_IPS_PER_STRIPE && !stripe.buckets.contains_key(&ip) {
-                false
-            } else {
-                stripe
-                    .buckets
-                    .entry(ip)
-                    .or_insert_with(|| {
-                        TokenBucket::new(cfg.ip_ceiling_capacity, cfg.ip_ceiling_refill)
-                    })
-                    .try_consume(now)
-            }
-        };
-        if !ceiling_ok {
-            self.blocked_count.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
         let key = IdentityKey::new(ip, device_id);
-        let mut stripe = self.identity_stripes[stripe_for_identity(&key)].lock();
-        let allowed = if stripe.buckets.len() >= MAX_IDENTITIES_PER_STRIPE
-            && !stripe.buckets.contains_key(&key)
-        {
-            false
-        } else {
-            stripe
+        let cfg = &self.config;
+
+        // ── 2. Per-identity bucket (partitioned across 32 striped locks) ─────
+        let identity_stripe_idx = stripe_for_identity(&key);
+        let identity_ok = {
+            let mut map = self.identity_stripes[identity_stripe_idx].lock();
+            let bucket = map
                 .buckets
                 .entry(key)
-                .or_insert_with(|| TokenBucket::new(cfg.identity_capacity, cfg.identity_refill))
-                .try_consume(now)
+                .or_insert_with(|| TokenBucket::new(cfg.identity_capacity, cfg.identity_refill));
+
+            let ok = bucket.try_consume(now);
+            if !ok {
+                self.soft_limit_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            ok
         };
+
+        // ── 3. Per-IP ceiling bucket (partitioned across 32 striped locks) ───
+        let ip_canonical = ip.to_canonical();
+        let ceiling_ok = if identity_ok {
+            let ip_stripe_idx = stripe_for_ip(ip_canonical);
+            let mut map = self.ip_ceiling_stripes[ip_stripe_idx].lock();
+            let bucket = map.buckets.entry(ip_canonical).or_insert_with(|| {
+                TokenBucket::new(cfg.ip_ceiling_capacity, cfg.ip_ceiling_refill)
+            });
+
+            bucket.try_consume(now)
+        } else {
+            false
+        };
+
+        let allowed = identity_ok && ceiling_ok;
+
         if !allowed {
-            self.soft_limit_hits.fetch_add(1, Ordering::Relaxed);
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -330,18 +327,49 @@ impl RateLimiter {
     /// Clears all rate-limiter buckets across all 32 partitions to immediately release memory during pressure.
     pub fn clear(&self) {
         for stripe in &self.identity_stripes {
-            stripe.lock().buckets = HashMap::new();
+            stripe.lock().buckets.clear();
         }
         for stripe in &self.ip_ceiling_stripes {
-            stripe.lock().buckets = HashMap::new();
+            stripe.lock().buckets.clear();
         }
     }
 }
 
-/// Local processes are exempt. Treat private networks like any other client network.
+// ── Private IP / exemption helpers ────────────────────────────────────────────
+
+/// Returns `true` for IPs that must never be rate-limited:
+///   - IPv4 loopback    (127.0.0.0/8)
+///   - IPv4 RFC-1918    (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+///   - IPv4 link-local  (169.254.0.0/16)
+///   - IPv6 loopback    (::1)
+///   - IPv6 Unique Local (fc00::/7 — covers fd00::/8 and Fly.io fdaa::/16)
+///   - IPv6 link-local  (fe80::/10)
 #[inline]
 pub fn is_exempt(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+    let ip = ip.to_canonical();
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 127.0.0.0/8  — loopback
+            o[0] == 127
+            // 10.0.0.0/8   — RFC-1918
+            || o[0] == 10
+            // 172.16.0.0/12 — RFC-1918
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+            // 192.168.0.0/16 — RFC-1918
+            || (o[0] == 192 && o[1] == 168)
+            // 169.254.0.0/16 — link-local (APIPA)
+            || (o[0] == 169 && o[1] == 254)
+        }
+        IpAddr::V6(v6) => {
+            // ::1 — loopback
+            v6.is_loopback()
+            // fc00::/7 — Unique Local (covers fd00::/8 and fdaa::/16 Fly.io internal)
+            || (v6.segments()[0] & 0xfe00) == 0xfc00
+            // fe80::/10 — link-local
+            || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -349,7 +377,7 @@ pub fn is_exempt(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -365,47 +393,34 @@ mod tests {
     // ── Exemption tests ───────────────────────────────────────────────────────
 
     #[test]
-    fn only_loopback_ips_are_exempt() {
+    fn private_and_loopback_ips_always_pass() {
+        // Capacity = 1, refill = 0 -> only 1 token; private IPs must ignore this.
         let limiter = tight_limiter(1.0, 1.0);
-        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            let ip = ip.parse().unwrap();
-            assert!(limiter.check(ip));
-            assert!(limiter.check(ip));
-        }
-        for ip in [
-            "192.168.1.100",
-            "10.1.2.3",
-            "172.16.0.1",
-            "169.254.1.2",
-            "fdaa::1",
-            "fc00::1",
-            "fe80::1",
-        ] {
-            let ip = ip.parse().unwrap();
-            assert!(limiter.check(ip));
-            assert!(!limiter.check(ip));
-        }
-    }
 
-    #[test]
-    fn identity_labels_are_bounded_on_utf8_boundaries() {
-        let label = format!("{}é", "x".repeat(63));
-        assert_eq!(device_label(&label).unwrap().len(), 63);
-        assert_eq!(device_label("  phone  "), Some("phone"));
-        assert_eq!(device_label("laptop\nphone"), None);
-        assert_eq!(device_label("   "), None);
-        let limiter = tight_limiter(2.0, 1.0);
-        let ip = "192.0.2.100".parse().unwrap();
-        assert!(limiter.check_with_identity(ip, Some(&label)));
-        assert!(!limiter.check_with_identity(ip, Some("another")));
-        assert_eq!(
-            limiter
-                .identity_stripes
-                .iter()
-                .map(|s| s.lock().buckets.len())
-                .sum::<usize>(),
-            1
-        );
+        let cases: &[IpAddr] = &[
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),      // IPv4 loopback
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),       // RFC-1918 /8
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),     // RFC-1918 /12 low boundary
+            IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255)), // RFC-1918 /12 high boundary
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),  // RFC-1918 /16
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),   // APIPA link-local
+            IpAddr::V6(Ipv6Addr::LOCALHOST),              // ::1
+            // fdaa::/16 -- Fly.io internal (covered by fc00::/7)
+            IpAddr::V6("fdaa:8b:56f6:a7b::2".parse().unwrap()),
+            // fd00::/8 -- generic Unique Local
+            IpAddr::V6("fd00::1".parse().unwrap()),
+            // fe80::/10 -- link-local
+            IpAddr::V6("fe80::1".parse().unwrap()),
+        ];
+
+        for &ip in cases {
+            for _ in 0..200 {
+                assert!(limiter.check(ip), "Expected exempt IP {ip} to always pass");
+            }
+        }
+
+        // No tokens consumed and no blocks recorded for exempt IPs.
+        assert_eq!(limiter.get_blocked_count(), 0);
     }
 
     #[test]
@@ -422,7 +437,7 @@ mod tests {
     #[test]
     fn test_ipv4_mapped_ipv6_exemption_and_identity_parity() {
         let limiter = tight_limiter(1.0, 1.0);
-        // IPv4-mapped addresses share a canonical identity.
+        // IPv4-mapped private IPs must be recognized as exempt
         let mapped_private: IpAddr = "::ffff:172.16.65.82".parse().unwrap();
         let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
         assert!(limiter.check(mapped_private));
@@ -589,5 +604,67 @@ mod tests {
 
         limiter.check(ip); // again -> soft_limit_hits = 2
         assert_eq!(limiter.get_soft_limit_hits(), 2);
+    }
+
+    #[test]
+    fn blocked_count_not_incremented_for_exempt_ips() {
+        let limiter = tight_limiter(0.0, 0.0); // zero tokens -- would block any public IP
+        let loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let private = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+
+        for _ in 0..100 {
+            assert!(limiter.check(loopback));
+            assert!(limiter.check(private));
+        }
+
+        assert_eq!(limiter.get_blocked_count(), 0);
+        assert_eq!(limiter.get_soft_limit_hits(), 0);
+    }
+
+    // ── is_exempt helper ──────────────────────────────────────────────────────
+
+    #[test]
+    fn is_exempt_covers_all_rfc1918_boundaries() {
+        // 10.0.0.0/8
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0))));
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(10, 255, 255, 255))));
+
+        // 172.16.0.0/12 boundaries
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0))));
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255))));
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(172, 15, 0, 1)))); // just outside low
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(172, 32, 0, 0)))); // just outside high
+
+        // 192.168.0.0/16
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0))));
+        assert!(is_exempt(IpAddr::V4(Ipv4Addr::new(192, 168, 255, 255))));
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(192, 169, 0, 0)))); // just outside
+
+        // Public IPs must NOT be exempt.
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!is_exempt(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+    }
+
+    #[test]
+    fn is_exempt_covers_ipv6_ranges() {
+        // ::1 loopback
+        assert!(is_exempt(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        // fc00::/7 -- Unique Local (includes fd::/8 and fdaa::/16)
+        assert!(is_exempt("fc00::1".parse::<IpAddr>().unwrap()));
+        assert!(is_exempt("fd00::1".parse::<IpAddr>().unwrap()));
+        assert!(is_exempt("fdaa:8b:56f6:a7b::2".parse::<IpAddr>().unwrap()));
+
+        // fe80::/10 -- link-local
+        assert!(is_exempt("fe80::1".parse::<IpAddr>().unwrap()));
+
+        // Public IPv6 must NOT be exempt.
+        assert!(!is_exempt(
+            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+        )); // Google DNS
+        assert!(!is_exempt(
+            "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
+        )); // Cloudflare DNS
     }
 }

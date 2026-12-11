@@ -90,11 +90,15 @@ pub fn create_dual_stack_tcp_listener(addr: SocketAddr) -> Result<TcpListener, s
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     let _ = socket.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = socket.set_reuse_port(true);
     let _ = socket.set_tcp_nodelay(true);
+    let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(8 * 1024 * 1024);
     #[cfg(unix)]
     let _ = socket.set_tos_v4(0xB8);
     if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
+        let _ = socket.set_only_v6(false);
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -108,22 +112,15 @@ pub async fn start_dot_server(
     host: &str,
     port: u16,
     tls_config: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let listener = create_dual_stack_tcp_listener(super::bind_address(host, port)?)?;
-    serve_dot(state, listener, tls_config, shutdown_rx).await
-}
-
-pub async fn serve_dot(
-    state: Arc<AppState>,
-    listener: TcpListener,
-    tls_config: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let addr = listener.local_addr()?;
+) -> Result<(), std::io::Error> {
+    let host_ip: std::net::IpAddr = host
+        .parse()
+        .unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    let addr = SocketAddr::new(host_ip, port);
+    let listener = create_dual_stack_tcp_listener(addr)?;
     let tls_acceptor = tls_config.map(tokio_rustls::TlsAcceptor::from);
-    let mut connections = tokio::task::JoinSet::new();
-    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(state.config.connection_limit()));
+    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(1024));
 
     if tls_acceptor.is_some() {
         info!(
@@ -139,22 +136,20 @@ pub async fn serve_dot(
 
     loop {
         tokio::select! {
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((mut socket, client_addr)) => {
                         let permit = match conn_limiter.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
-                                debug!("[dot] Connection limit reached for {}", client_addr);
+                                warn!("[dot] Max concurrent DoT connections (1024) reached; shedding connection from {}", client_addr);
                                 drop(socket);
                                 continue;
                             }
                         };
                         let state_clone = state.clone();
                         let acceptor_clone = tls_acceptor.clone();
-                        let stop = shutdown_rx.clone();
-                        connections.spawn(async move {
+                        tokio::spawn(async move {
                             let _permit = permit;
                             let _ = socket.set_nodelay(true);
                             {
@@ -167,7 +162,7 @@ pub async fn serve_dot(
                             }
 
                             // 1. Extract real client IP via PROXY v2 (or retain direct peer socket)
-                            let (real_client_addr, pre_read) = parse_proxy_from_peer(&mut socket, client_addr, state_clone.config.is_trusted_proxy(client_addr.ip())).await;
+                            let (real_client_addr, pre_read) = parse_proxy_v2_header(&mut socket, client_addr).await;
                             let stream = PrefixedStream::new(pre_read, socket);
 
                             // 2. Perform Native TLS termination if enabled, otherwise handle stream directly
@@ -178,7 +173,7 @@ pub async fn serve_dot(
                                         let dev_tag = sni
                                             .as_deref()
                                             .and_then(crate::security::auth::parse_friendly_device_slug);
-                                        serve_framed_dns(tls_stream, real_client_addr, state_clone, dev_tag, "DoT", DOT_IDLE_TIMEOUT, stop).await;
+                                        handle_dot_connection(tls_stream, real_client_addr, state_clone, dev_tag).await;
                                     }
                                     Err(_) => debug!("[dot] TLS handshake timed out from {}", real_client_addr),
                                     Ok(Err(e)) => {
@@ -194,12 +189,13 @@ pub async fn serve_dot(
                                     }
                                 }
                             } else {
-                                serve_framed_dns(stream, real_client_addr, state_clone, None, "DoT", DOT_IDLE_TIMEOUT, stop).await;
+                                handle_dot_connection(stream, real_client_addr, state_clone, None).await;
                             }
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        warn!("[dot] Accept error: {}", e);
+                    }
                 }
             }
             res = shutdown_rx.changed() => {
@@ -210,43 +206,37 @@ pub async fn serve_dot(
             }
         }
     }
-    while connections.join_next().await.is_some() {}
     Ok(())
 }
 
 const PROXY_V2_MAGIC: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
-/// Returns whether the operator explicitly trusts this peer to supply transport metadata.
+/// Determines if an IP is a trusted internal reverse proxy peer (loopback, RFC 1918 private IPv4, or unique-local / link-local IPv6).
 pub fn is_trusted_proxy_peer(ip: std::net::IpAddr) -> bool {
-    crate::config::Config::from_env().is_trusted_proxy(ip)
-}
-
-pub async fn parse_proxy_v2_header<S>(socket: &mut S, peer: SocketAddr) -> (SocketAddr, Vec<u8>)
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    parse_proxy_from_peer(socket, peer, is_trusted_proxy_peer(peer.ip())).await
+    let canonical = ip.to_canonical();
+    match canonical {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// Attempts to parse HAProxy PROXY protocol v2 header from the incoming stream.
 /// If present, extracts the real client SocketAddr and returns any extra bytes read.
 /// If absent (e.g. direct TCP / health check), returns the original SocketAddr and the buffered bytes.
-pub(super) async fn parse_proxy_from_peer<S>(
+pub async fn parse_proxy_v2_header<S>(
     socket: &mut S,
     fallback_addr: SocketAddr,
-    trusted: bool,
 ) -> (SocketAddr, Vec<u8>)
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    if !trusted {
-        return (fallback_addr, Vec::new());
-    }
     let mut header_buf = [0u8; 16];
     let mut total_read = 0;
 
     // Read the first byte to see if stream is active
-    let n = match tokio::time::timeout(DOT_READ_TIMEOUT, socket.read(&mut header_buf[0..1])).await {
+    let n = match tokio::time::timeout(DOT_IDLE_TIMEOUT, socket.read(&mut header_buf[0..1])).await {
         Ok(Ok(n)) if n > 0 => n,
         _ => return (fallback_addr, Vec::new()),
     };
@@ -279,16 +269,23 @@ where
     }
 
     if total_read >= 12 && &header_buf[..12] == PROXY_V2_MAGIC {
+        // SECURITY: Reject PROXY v2 header injection from untrusted public peers
+        if !is_trusted_proxy_peer(fallback_addr.ip()) {
+            warn!(
+                "[dot] Untrusted peer {} attempted to inject PROXY v2 header; ignoring header to prevent IP spoofing",
+                fallback_addr
+            );
+            return (fallback_addr, Vec::new());
+        }
+
         // Ensure all 16 fixed header bytes are read
         if total_read < 16
-            && !matches!(
-                tokio::time::timeout(
-                    DOT_READ_TIMEOUT,
-                    socket.read_exact(&mut header_buf[total_read..16]),
-                )
-                .await,
-                Ok(Ok(_))
+            && tokio::time::timeout(
+                DOT_READ_TIMEOUT,
+                socket.read_exact(&mut header_buf[total_read..16]),
             )
+            .await
+            .is_err()
         {
             return (fallback_addr, Vec::new());
         }
@@ -297,7 +294,7 @@ where
         let fam_proto = header_buf[13];
         let addr_len = u16::from_be_bytes([header_buf[14], header_buf[15]]) as usize;
 
-        // Local admission limit for the address block and optional PROXYv2 metadata.
+        // HAProxy PROXY v2 specification defines max total header size as 536 bytes
         if addr_len > 536 {
             return (fallback_addr, Vec::new());
         }
@@ -305,17 +302,13 @@ where
         if (ver_cmd & 0xF0) == 0x20 {
             let mut addr_buf = vec![0u8; addr_len];
             if addr_len > 0
-                && !matches!(
-                    tokio::time::timeout(DOT_READ_TIMEOUT, socket.read_exact(&mut addr_buf)).await,
-                    Ok(Ok(_))
-                )
+                && tokio::time::timeout(DOT_READ_TIMEOUT, socket.read_exact(&mut addr_buf))
+                    .await
+                    .is_err()
             {
                 return (fallback_addr, Vec::new());
             }
 
-            if ver_cmd != 0x21 {
-                return (fallback_addr, Vec::new());
-            }
             let real_addr = match fam_proto {
                 0x11 if addr_len >= 12 => {
                     // AF_INET (IPv4), STREAM (TCP)
@@ -354,7 +347,7 @@ where
     (fallback_addr, header_buf[..total_read].to_vec())
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 async fn read_exact_buffered<S>(
     socket: &mut S,
     pre_read: &mut Vec<u8>,
@@ -381,21 +374,18 @@ where
     Ok(needed)
 }
 
-pub(super) async fn serve_framed_dns<S>(
+async fn handle_dot_connection<S>(
     socket: S,
     client_addr: SocketAddr,
     state: Arc<AppState>,
     dev_tag: Option<String>,
-    protocol: &'static str,
-    idle_timeout: Duration,
-    mut stop: tokio::sync::watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let client_ip = client_addr.ip().to_canonical();
 
-    // Apply connection admission to the authenticated proxy source or direct peer.
+    // Check rate limiter (private/internal Fly.io proxy IPs are automatically exempt).
     if !state.check_rate_limit(client_ip, dev_tag.as_deref()) {
         let mut s = socket;
         let _ = s.shutdown().await;
@@ -403,8 +393,8 @@ pub(super) async fn serve_framed_dns<S>(
     }
 
     let (mut reader, mut writer) = tokio::io::split(socket);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-    let in_flight = Arc::new(tokio::sync::Semaphore::new(4));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(16));
 
     let writer_task = tokio::spawn(async move {
         while let Some(resp) = rx.recv().await {
@@ -418,10 +408,8 @@ pub(super) async fn serve_framed_dns<S>(
     loop {
         // Read 2-byte length prefix (RFC 7858 Section 3.4 idle timeout)
         let mut len_buf = [0u8; 2];
-        let read_res = tokio::select! {
-            _ = async { let _ = stop.wait_for(|value| *value).await; } => break,
-            read = tokio::time::timeout(idle_timeout, reader.read_exact(&mut len_buf)) => read,
-        };
+        let read_res =
+            tokio::time::timeout(DOT_IDLE_TIMEOUT, reader.read_exact(&mut len_buf)).await;
         match read_res {
             Ok(Ok(2)) => {}
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
@@ -433,7 +421,7 @@ pub(super) async fn serve_framed_dns<S>(
         }
 
         let msg_len = u16::from_be_bytes(len_buf) as usize;
-        if msg_len < 12 {
+        if msg_len == 0 || msg_len > 4096 {
             break;
         }
 
@@ -443,16 +431,13 @@ pub(super) async fn serve_framed_dns<S>(
             break;
         }
 
-        if query[2] & 0x80 != 0 {
-            break;
-        }
         if !state.check_rate_limit(client_ip, dev_tag.as_deref()) {
             let fail = build_servfail_response(&query);
             let _ = tx.send(fail).await;
             break;
         }
 
-        let Ok(permit) = in_flight.clone().acquire_owned().await else {
+        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
             break;
         };
         let state_c = state.clone();
@@ -465,7 +450,7 @@ pub(super) async fn serve_framed_dns<S>(
                 &query,
                 client_ip,
                 dev_tag_c.as_deref(),
-                protocol,
+                "DoT",
             )
             .await;
             let _ = tx_c.send(resp_bytes).await;
@@ -541,7 +526,7 @@ mod tests {
         data.extend_from_slice(&[0x00, 0x05, b'h', b'e', b'l', b'l', b'o']);
 
         let mut cursor = Cursor::new(data);
-        let (extracted_addr, pre_read) = parse_proxy_from_peer(&mut cursor, fallback, true).await;
+        let (extracted_addr, pre_read) = parse_proxy_v2_header(&mut cursor, fallback).await;
 
         assert_eq!(extracted_addr.ip(), IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(extracted_addr.port(), 1234);
@@ -571,7 +556,7 @@ mod tests {
         data.extend_from_slice(&853u16.to_be_bytes()); // dst port
 
         let mut cursor = Cursor::new(data);
-        let (extracted_addr, pre_read) = parse_proxy_from_peer(&mut cursor, fallback, true).await;
+        let (extracted_addr, pre_read) = parse_proxy_v2_header(&mut cursor, fallback).await;
 
         assert_eq!(extracted_addr.ip(), IpAddr::V6(src_v6));
         assert_eq!(extracted_addr.port(), 4321);
@@ -587,8 +572,7 @@ mod tests {
         ];
 
         let mut cursor = Cursor::new(data.clone());
-        let (extracted_addr, mut pre_read) =
-            parse_proxy_from_peer(&mut cursor, fallback, true).await;
+        let (extracted_addr, mut pre_read) = parse_proxy_v2_header(&mut cursor, fallback).await;
 
         assert_eq!(extracted_addr, fallback);
         assert!(!pre_read.is_empty());
@@ -614,7 +598,7 @@ mod tests {
         data.extend_from_slice(&853u16.to_be_bytes()); // dst port
 
         let mut cursor = Cursor::new(data);
-        let (extracted_addr, _pre_read) = parse_proxy_from_peer(&mut cursor, fallback, false).await;
+        let (extracted_addr, _pre_read) = parse_proxy_v2_header(&mut cursor, fallback).await;
 
         // Must reject spoofed IP and retain the real direct peer fallback address
         assert_eq!(extracted_addr, fallback);
@@ -623,26 +607,26 @@ mod tests {
     #[tokio::test]
     async fn test_prefixed_stream_tls_handshake() {
         use crate::server::tls::DynamicCertResolver;
-        use tokio_rustls::rustls;
         use tokio_rustls::rustls::pki_types::ServerName;
 
-        crate::http_client::install_tls_provider();
-        let rcgen::CertifiedKey { cert, signing_key } =
+        let resolver =
+            Arc::new(DynamicCertResolver::from_self_signed(&["localhost".to_string()]).unwrap());
+        let server_cfg = crate::server::tls::create_dynamic_dot_server_config(resolver).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+
+        // Build root cert store for client using server's cert
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        // Generate self-signed cert for client trust
+        let self_signed =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.der().clone()).unwrap();
-        let server_key = rustls::sign::CertifiedKey::from_der(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-            rustls::crypto::CryptoProvider::get_default().unwrap(),
-        )
-        .unwrap();
-        let resolver = Arc::new(DynamicCertResolver::new(Arc::new(server_key)));
-        let acceptor = tokio_rustls::TlsAcceptor::from(
-            crate::server::tls::create_dynamic_dot_server_config(resolver).unwrap(),
-        );
-        let mut client_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
+        let cert_der =
+            tokio_rustls::rustls::pki_types::CertificateDer::from(self_signed.cert.der().to_vec());
+        let _ = root_store.add(cert_der);
+
+        // Client config with dangerous cert verifier (for self-signed test)
+        let mut client_cfg = tokio_rustls::rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerification))
             .with_no_client_auth();
         client_cfg.alpn_protocols = vec![b"dot".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
@@ -651,7 +635,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let fallback: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-            let (real_addr, pre_read) = parse_proxy_from_peer(&mut server_io, fallback, true).await;
+            let (real_addr, pre_read) = parse_proxy_v2_header(&mut server_io, fallback).await;
             let stream = PrefixedStream::new(pre_read, server_io);
             let mut tls_stream = acceptor.accept(stream).await.unwrap();
             let mut buf = [0u8; 4];
@@ -676,6 +660,56 @@ mod tests {
         assert_eq!(&req_buf, b"PING");
         assert_eq!(&resp_buf, b"PONG");
         assert_eq!(server_addr.to_string(), "127.0.0.1:12345");
+    }
+
+    #[derive(Debug)]
+    struct NoCertVerification;
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoCertVerification {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _server_name: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            vec![
+                tokio_rustls::rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                tokio_rustls::rustls::SignatureScheme::ED25519,
+                tokio_rustls::rustls::SignatureScheme::RSA_PSS_SHA256,
+            ]
+        }
     }
 
     #[tokio::test]

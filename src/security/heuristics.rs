@@ -280,7 +280,7 @@ const FLAG_EXPIRY_MS: u64 = 3_600_000; // Retain suspicious status for 1 hour
 
 #[derive(Debug, Clone)]
 struct ClientFp {
-    uniq_domains: HashSet<u64>,
+    uniq_domains: HashSet<String>,
     queries: u32,
     tunnel_hits: u32,
     window_start: Instant,
@@ -307,7 +307,6 @@ pub struct SuspiciousEvent {
 #[derive(Debug)]
 pub struct ClientFingerprintTracker {
     fp_map: RwLock<HashMap<IpAddr, ClientFp>>,
-    domain_hasher: std::hash::RandomState,
     nx_map: RwLock<HashMap<IpAddr, ClientNx>>,
     suspicious_history: RwLock<std::collections::VecDeque<SuspiciousEvent>>,
     total_fp_events: AtomicU64,
@@ -323,7 +322,6 @@ impl ClientFingerprintTracker {
     pub fn new() -> Self {
         Self {
             fp_map: RwLock::new(HashMap::new()),
-            domain_hasher: std::hash::RandomState::new(),
             nx_map: RwLock::new(HashMap::new()),
             suspicious_history: RwLock::new(std::collections::VecDeque::with_capacity(64)),
             total_fp_events: AtomicU64::new(0),
@@ -338,9 +336,6 @@ impl ClientFingerprintTracker {
         let client_ip = client_ip.to_canonical();
         let now = Instant::now();
         let mut map = self.fp_map.write();
-        if map.len() >= 3000 && !map.contains_key(&client_ip) {
-            return;
-        }
         let fp = map.entry(client_ip).or_insert_with(|| ClientFp {
             uniq_domains: HashSet::new(),
             queries: 0,
@@ -349,12 +344,11 @@ impl ClientFingerprintTracker {
             flagged: None,
             flagged_at: None,
         });
-        fp.queries = fp.queries.saturating_add(1);
+        fp.queries += 1;
         fp.flagged = Some(flag_type);
         fp.flagged_at = Some(now);
         self.total_fp_events.fetch_add(1, Ordering::Relaxed);
 
-        drop(map);
         let mut hist = self.suspicious_history.write();
         if hist.len() >= 50 {
             hist.pop_back();
@@ -375,8 +369,22 @@ impl ClientFingerprintTracker {
         let now = Instant::now();
         let mut map = self.fp_map.write();
 
-        if map.len() >= 3000 && !map.contains_key(&client_ip) {
-            return None;
+        // Prevent unbounded memory growth — cap at 3000 clients.
+        // Retain: flagged clients (still serving out flag expiry) OR recently active (within 120s)
+        if map.len() >= 3_000 {
+            map.retain(|_, v| {
+                let recently_active = now.duration_since(v.window_start).as_secs() < 120;
+                let flagged_valid = v.flagged.is_some()
+                    && v.flagged_at.is_some_and(|t| {
+                        now.duration_since(t).as_millis() < FLAG_EXPIRY_MS as u128
+                    });
+                recently_active || flagged_valid
+            });
+            if map.len() >= 3_000 && !map.contains_key(&client_ip) {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                }
+            }
         }
 
         let fp = map.entry(client_ip).or_insert_with(|| ClientFp {
@@ -405,14 +413,13 @@ impl ClientFingerprintTracker {
             }
         }
 
-        fp.queries = fp.queries.saturating_add(1);
+        fp.queries += 1;
         let clean = domain.trim_end_matches('.').to_ascii_lowercase();
         let is_legit = is_known_immune(&clean);
 
         // Cap per-client uniq_domains: sufficient for scan detection, prevents per-client heap growth
         if fp.uniq_domains.len() <= FP_SCAN_UNIQ + 10 && !clean.is_empty() && !is_legit {
-            use std::hash::BuildHasher;
-            fp.uniq_domains.insert(self.domain_hasher.hash_one(&clean));
+            fp.uniq_domains.insert(clean.clone());
         }
 
         let mut newly_flagged = None;
@@ -457,8 +464,15 @@ impl ClientFingerprintTracker {
         let now = Instant::now();
         let mut nx_map = self.nx_map.write();
 
-        if nx_map.len() >= 3000 && !nx_map.contains_key(&client_ip) {
-            return None;
+        if nx_map.len() >= 3000 {
+            nx_map.retain(|_, v| {
+                now.duration_since(v.window_start).as_millis() < NX_WINDOW_MS as u128
+            });
+            if nx_map.len() >= 3000 && !nx_map.contains_key(&client_ip) {
+                if let Some(oldest) = nx_map.keys().next().cloned() {
+                    nx_map.remove(&oldest);
+                }
+            }
         }
 
         let rec = nx_map.entry(client_ip).or_insert_with(|| ClientNx {
@@ -484,16 +498,11 @@ impl ClientFingerprintTracker {
             0.0
         };
 
-        let total_count = rec.total_count;
-        drop(nx_map);
         if rate >= 0.60 {
             let mut fp_map = self.fp_map.write();
-            if fp_map.len() >= 3000 && !fp_map.contains_key(&client_ip) {
-                return None;
-            }
             let fp = fp_map.entry(client_ip).or_insert_with(|| ClientFp {
                 uniq_domains: HashSet::new(),
-                queries: total_count,
+                queries: rec.total_count,
                 tunnel_hits: 0,
                 window_start: now,
                 flagged: None,
@@ -533,7 +542,6 @@ impl ClientFingerprintTracker {
             }
         }
 
-        drop(map);
         if res.len() < 20 {
             let hist = self.suspicious_history.read();
             for ev in hist.iter() {
@@ -572,7 +580,6 @@ impl ClientFingerprintTracker {
                     .is_some_and(|t| now.duration_since(t).as_millis() < FLAG_EXPIRY_MS as u128);
             recently_active || flagged_valid
         });
-        drop(map);
         let mut nx = self.nx_map.write();
         nx.retain(|_, v| now.duration_since(v.window_start).as_millis() < NX_WINDOW_MS as u128);
     }

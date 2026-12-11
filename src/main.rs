@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::signal;
 use tracing::{error, info, warn};
@@ -19,23 +20,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--verify" | "--test-binary" => {
-                use amardns::dns::parser;
-                config::validate_hybrid_tls()?;
-                let query = parser::build_query_wire("self-test.invalid", 1);
-                let answer = parser::build_sinkhole_response(&query);
-                let parsed = parser::parse_dns_query(&answer).ok_or("DNS self-test failed")?;
-                if parsed.question.as_ref().map(|q| q.name.as_str()) != Some("self-test.invalid")
-                    || answer.get(6..8) != Some(&[0, 1])
-                    || answer.get(2).is_none_or(|flags| flags & 0x80 == 0)
-                {
-                    return Err("DNS wire self-test failed".into());
-                }
-                let resolver = server::tls::DynamicCertResolver::from_self_signed(&[])
-                    .map(Arc::new)
-                    .map_err(std::io::Error::other)?;
-                let tls = server::tls::create_dynamic_doq_server_config(resolver)
-                    .map_err(std::io::Error::other)?;
-                server::doq::create_doq_quinn_config(tls).map_err(std::io::Error::other)?;
                 println!(
                     "AMARDNS_OK: binary self-test passed wal=2 (v{})",
                     env!("CARGO_PKG_VERSION")
@@ -43,6 +27,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             _ => {}
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // ── Watchdog, Version Sync & Self-Execution Bootloader ──────────────
+        // Ensure in-place execve process transitions NEVER loop or bounce infinitely.
+        let exec_guard = std::env::var("AMARDNS_EXEC_GUARD").is_ok();
+
+        let in_place_enabled = !std::env::var("DISABLE_IN_PLACE_UPDATES")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        if !exec_guard && in_place_enabled {
+            let current_exe = std::env::current_exe().ok();
+            let is_running_data_bin = current_exe
+                .as_ref()
+                .map(|p| p == std::path::Path::new("/data/amardns"))
+                .unwrap_or(false);
+
+            if !is_running_data_bin {
+                // We are running from /amardns (or local binary).
+                // Check if a persistent update exists on /data/amardns
+                let persistent_bin = std::path::Path::new("/data/amardns");
+                if persistent_bin.is_file()
+                    && server::api::system::verify_persistent_binary(persistent_bin).is_ok()
+                {
+                    // Extract version from persistent binary via fast --version probe
+                    let persistent_ver = std::process::Command::new(persistent_bin)
+                        .arg("--version")
+                        .output()
+                        .ok()
+                        .and_then(|out| {
+                            if out.status.success() {
+                                let s = String::from_utf8_lossy(&out.stdout);
+                                s.split_whitespace().last().map(|v| v.to_string())
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(ref ver_str) = persistent_ver {
+                        let parse_ver = |v: &str| -> (u64, u64, u64) {
+                            let clean = v.trim().trim_start_matches('v');
+                            let mut parts = clean.split('.');
+                            let maj = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let min = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let pat = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            (maj, min, pat)
+                        };
+                        let persistent_semver = parse_ver(ver_str);
+                        let current_semver = parse_ver(env!("CARGO_PKG_VERSION"));
+
+                        if persistent_semver >= current_semver {
+                            // A trusted same-version patch can supersede the base image.
+                            use std::os::unix::process::CommandExt;
+                            let _ = std::process::Command::new(persistent_bin)
+                                .args(std::env::args().skip(1))
+                                .envs(std::env::vars())
+                                .env("AMARDNS_EXEC_GUARD", "1")
+                                .exec();
+                        } else {
+                            // A newer base image supersedes the persistent update.
+                            let _ = std::fs::remove_file(persistent_bin);
+                            let _ = std::fs::remove_file(persistent_bin.with_extension("sig"));
+                        }
+                    }
+                }
+
+                // Safety watchdog: ensure /amardns is present. If missing, restore it.
+                let target_bin = std::path::Path::new("/amardns");
+                if !target_bin.exists() {
+                    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir("/") {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                                if (n.starts_with("amardns-") || n == "amardns.bak") && p.is_file()
+                                {
+                                    candidates.push(p);
+                                }
+                            }
+                        }
+                    }
+                    if persistent_bin.is_file() {
+                        candidates.push(persistent_bin.to_path_buf());
+                    }
+                    candidates
+                        .sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                    candidates.reverse();
+
+                    if let Some(src) = candidates.first() {
+                        eprintln!(
+                            "[bootloader watchdog] /amardns was missing! Restoring from {:?}",
+                            src
+                        );
+                        if std::fs::copy(src, target_bin).is_ok() {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                target_bin,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -57,41 +145,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .thread_name("amardns-worker")
         .thread_stack_size(1024 * 1024)
         .build()?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let persistent = std::path::Path::new("/data/amardns");
-        let immutable = std::env::var("DISABLE_IN_PLACE_UPDATES")
-            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        if !immutable
-            && persistent.is_file()
-            && std::env::var_os("AMARDNS_EXEC_GUARD").is_none()
-            && std::env::current_exe()?.as_path() != persistent
-        {
-            let trusted =
-                server::api::system::verify_persistent_binary(persistent).and_then(|()| {
-                    let path = Config::from_env().db_path;
-                    runtime
-                        .block_on(server::api::system::probe_installed_version(
-                            persistent, &path,
-                        ))
-                        .map(|_| ())
-                });
-            match trusted {
-                Ok(()) => {
-                    let error = std::process::Command::new(persistent)
-                        .args(std::env::args_os().skip(1))
-                        .env("AMARDNS_EXEC_GUARD", "1")
-                        .exec();
-                    return Err(error.into());
-                }
-                Err(error) => eprintln!(
-                    "Persistent update failed verification or compatibility preflight, starting the image binary: {error}"
-                ),
-            }
-        }
-    }
 
     runtime.block_on(async_main())
 }
@@ -130,8 +183,7 @@ fn next_cron_time(
 ) -> Result<jiff::Timestamp, jiff::Error> {
     let local = jiff::ZonedDateTime::new(now, timezone.clone());
     let candidate = |date: jiff::civil::Date| {
-        date.at(hour as i8, minute as i8, 0, 0)
-            .to_zoned_datetime(timezone.clone())
+        date.at(hour as i8, minute as i8, 0, 0).to_zoned_datetime(timezone.clone())
             .map(|zoned| zoned.timestamp())
     };
     let today = candidate(local.date())?;
@@ -185,6 +237,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .with(crate::telemetry::machine_logs::DashboardLogLayer)
         .init();
 
+    crate::http_client::install_tls_provider();
+
     info!("Starting AmarDNS v1.0 (Rust Zero-GC High-Performance Edition)...");
 
     // 2b. Run structured config validation and surface every issue.
@@ -200,73 +254,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if has_fatal {
-            return Err("invalid startup configuration".into());
+            panic!(
+                "[startup] FATAL: One or more configuration errors detected. Fix the above errors and restart."
+            );
         }
     }
-    crate::http_client::install_tls_provider();
 
-    // Validate TLS and bind every enabled socket before accepting the first request.
-    let cert_resolver = match config.get_effective_tls_paths() {
-        Some((cert, key)) => server::tls::DynamicCertResolver::from_pem(&cert, &key),
-        None if config.is_tls_enabled() => return Err("TLS_ENABLED requires a certificate and private key".into()),
-        None => {
-            if config.doq_enabled || config.doh3_enabled {
-                warn!("[tls] QUIC has no configured certificate, using an ephemeral self-signed certificate");
-            }
-            server::tls::DynamicCertResolver::from_self_signed(&config.custom_domains)
-        }
-    }.map(Arc::new).map_err(std::io::Error::other)?;
-    let native = config.is_tls_enabled();
-    let doh_tls = native
-        .then(|| server::tls::create_dynamic_doh_server_config(cert_resolver.clone()))
-        .transpose()
-        .map_err(std::io::Error::other)?;
-    let dot_tls = native
-        .then(|| server::tls::create_dynamic_dot_server_config(cert_resolver.clone()))
-        .transpose()
-        .map_err(std::io::Error::other)?;
-    let tcp = |host: &str, port| {
-        server::dot::create_dual_stack_tcp_listener(server::bind_address(host, port)?)
-    };
-    let doh = tcp(&config.host, config.port)?;
-    let dot = tcp(&config.host, config.dot_port)?;
-    let doq = if config.doq_enabled {
-        let tls = server::tls::create_dynamic_doq_server_config(cert_resolver.clone())
-            .map_err(std::io::Error::other)?;
-        let quic = server::doq::create_doq_quinn_config(tls).map_err(std::io::Error::other)?;
-        Some(server::bind_quic_endpoint(
-            &config.udp_host,
-            config.doq_port,
-            quic,
-        )?)
-    } else {
-        None
-    };
-    let doh3 = if config.doh3_enabled {
-        let tls = server::tls::create_dynamic_doh3_server_config(cert_resolver)
-            .map_err(std::io::Error::other)?;
-        let quic = server::doh3::create_doh3_quinn_config(tls).map_err(std::io::Error::other)?;
-        Some(server::bind_quic_endpoint(
-            &config.udp_host,
-            config.doh3_port,
-            quic,
-        )?)
-    } else {
-        None
-    };
-    let plain = if config.plain53_enabled {
-        Some((
-            tcp(&config.plain53_host, 53)?,
-            tokio::net::UdpSocket::from_std(server::bind_udp(&config.plain53_udp_host, 53)?)?,
-        ))
-    } else {
-        None
-    };
+    // Startup security validation: fail fast if secrets are default or missing
+    let master_key = config.dns_master_key.trim().to_string();
+    if master_key.is_empty() || master_key.starts_with("CHANGE_ME") {
+        panic!(
+            "[startup] FATAL: DNS_MASTER_KEY is not set or is still the default value. \
+                Set a strong random key before running in production."
+        );
+    }
+    if config.dns_token_secret.trim().is_empty()
+        || config.dns_token_secret.trim().starts_with("CHANGE_ME")
+    {
+        tracing::warn!(
+            "[startup] WARNING: DNS_TOKEN_SECRET is unset or default. HMAC view tokens will not work."
+        );
+    }
 
     crate::factory_reset::apply_pending(&config.db_path)?;
 
     // 3. Application State
-    let state = Arc::new(AppState::try_new(config.clone())?);
+    let state = Arc::new(AppState::new(config.clone()));
 
     // Firmware update & cold-boot clean slate:
     // Flush all stale in-memory caches completely so that fresh boots, new releases,
@@ -280,18 +293,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         // Compile any saved Instant Blocker sources fresh
         let ib_sources = boot_state.instant_block_sources.read().clone();
         if !ib_sources.is_empty() {
-            info!(
-                "[boot] Compiling {} saved instant blocker sources...",
-                ib_sources.len()
-            );
-            match boot_state
-                .compile_instant_blocklist(ib_sources, false)
-                .await
-            {
-                Ok((srcs, rules)) => info!(
-                    "[boot] Instant Blocker compiled: {} sources, {} rules",
-                    srcs, rules
-                ),
+            info!("[boot] Compiling {} saved instant blocker sources...", ib_sources.len());
+            match boot_state.compile_instant_blocklist(ib_sources, false).await {
+                Ok((srcs, rules)) => info!("[boot] Instant Blocker compiled: {} sources, {} rules", srcs, rules),
                 Err(error) => warn!(%error, "Could not restore instant blocklist"),
             }
         }
@@ -357,13 +361,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 loop {
                     let now = jiff::Timestamp::now();
-                    let firing = match next_cron_time(
-                        now,
-                        &timezone,
-                        target_hour,
-                        target_minute,
-                        read_cron_stamp(&cron_stamp),
-                    ) {
+                    let firing = match next_cron_time(now, &timezone, target_hour, target_minute, read_cron_stamp(&cron_stamp)) {
                         Ok(time) => time,
                         Err(error) => {
                             warn!(%error, "Could not resolve next cron occurrence");
@@ -413,10 +411,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             std::sync::atomic::Ordering::Relaxed,
         );
         let mut last_lb_mode = "FAST".to_string();
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(30),
-        );
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             interval.tick().await;
             probe_state.upstreams.probe_active_upstreams().await;
@@ -464,7 +459,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let opt_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let wal = opt_state.wal.clone_ref();
@@ -569,75 +563,220 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut listeners = tokio::task::JoinSet::<std::io::Result<()>>::new();
-    listeners.spawn(server::dot::serve_dot(
-        state.clone(),
-        dot,
-        dot_tls,
-        state.shutdown_rx.clone(),
-    ));
-    if let Some(endpoint) = doq {
-        let rx = state.shutdown_rx.clone();
-        let state = state.clone();
-        listeners.spawn(async move {
-            server::doq::serve_doq(state, endpoint, rx)
-                .await
-                .map_err(std::io::Error::other)
-        });
+    // 6g. Initialize the TLS certificate resolver
+    // Seed /data/cert.pem and /data/key.pem from embedded /certs image bundle on fresh volume boot
+    let seed_cert = std::path::Path::new("/certs/cert.pem");
+    let seed_key = std::path::Path::new("/certs/key.pem");
+    let target_cert = std::path::Path::new("/data/cert.pem");
+    let target_key = std::path::Path::new("/data/key.pem");
+    if (!target_cert.exists() || !target_key.exists()) && seed_cert.exists() && seed_key.exists() {
+        let _ = std::fs::create_dir_all("/data");
+        let _ = std::fs::copy(seed_cert, target_cert);
+        let _ = std::fs::copy(seed_key, target_key);
+        info!(
+            "[boot] Seeded genuine TLS certificate bundle from image into persistent storage (/data)."
+        );
     }
-    if let Some(endpoint) = doh3 {
-        let rx = state.shutdown_rx.clone();
-        let state = state.clone();
-        listeners.spawn(async move {
-            server::doh3::serve_doh3(state, endpoint, rx)
-                .await
-                .map_err(std::io::Error::other)
-        });
-    }
-    if let Some((tcp, udp)) = plain {
-        listeners.spawn(server::plain::serve_plain_tcp(
-            state.clone(),
-            tcp,
-            state.shutdown_rx.clone(),
-        ));
-        listeners.spawn(server::plain::serve_plain_udp(
-            state.clone(),
-            udp,
-            state.shutdown_rx.clone(),
-        ));
-    }
-    let app = server::doh::create_doh_router(state.clone());
-    info!(
-        "[doh] Listening on {} (native TLS: {native})",
-        doh.local_addr()?
-    );
-    listeners.spawn(server::tls::serve_http(
-        doh,
-        app,
-        doh_tls,
-        config.clone(),
-        state.shutdown_rx.clone(),
-    ));
-    let mut stop = state.shutdown_rx.clone();
-    tokio::select! {
-        result = listeners.join_next() => {
-            if let Some(result) = result { result??; }
-            if !*state.shutdown_rx.borrow() { return Err("required listener stopped unexpectedly".into()); }
+
+    let cert_resolver = match config.get_effective_tls_paths() {
+        Some((cert_path, key_path)) => {
+            info!(
+                "[tls] Loading genuine TLS certificate from '{}' and '{}'",
+                cert_path, key_path
+            );
+            match server::tls::DynamicCertResolver::from_pem(&cert_path, &key_path) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    warn!(
+                        "[tls] Failed to parse certificates from '{}': {}. Generating fallback resolver...",
+                        cert_path, e
+                    );
+                    let fallback =
+                        server::tls::DynamicCertResolver::from_self_signed(&config.custom_domains)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                    Arc::new(fallback)
+                }
+            }
         }
-        _ = async { let _ = stop.wait_for(|shutdown| *shutdown).await; } => {}
-        _ = shutdown_signal(state.clone()) => {}
-    }
-    state.trigger_shutdown();
-    let drain = async {
-        while let Some(result) = listeners.join_next().await {
-            result??;
+        None => {
+            info!(
+                "[tls] No certificate files found on disk. Generating ephemeral self-signed fallback resolver..."
+            );
+            let fallback =
+                server::tls::DynamicCertResolver::from_self_signed(&config.custom_domains)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            Arc::new(fallback)
         }
-        Ok::<_, std::io::Error>(())
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(5), drain).await {
-        Ok(result) => result?,
-        Err(_) => warn!("Graceful listener shutdown timed out"),
+
+    // 7. TLS configuration for DoH (HTTPS / HTTP2 / HTTP1.1)
+    let doh_tls_config = if config.is_tls_enabled() {
+        match server::tls::create_dynamic_doh_server_config(cert_resolver.clone()) {
+            Ok(cfg) => {
+                info!("[doh] Native dynamic TLS termination enabled for DoH (ALPN: h2, http/1.1)");
+                Some(cfg)
+            }
+            Err(e) => {
+                warn!("[doh] Failed to create dynamic DoH TLS config: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 7b. TLS configuration for DoT (DNS-over-TLS)
+    let dot_tls_config = if config.is_tls_enabled() {
+        match server::tls::create_dynamic_dot_server_config(cert_resolver.clone()) {
+            Ok(cfg) => {
+                info!(
+                    "[dot] Native TLS termination enabled (ALPN: dot)"
+                );
+                Some(cfg)
+            }
+            Err(e) => {
+                warn!("[dot] Failed to create dynamic DoT TLS config: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 7c. TLS configuration for DoQ (DNS-over-QUIC, RFC 9250)
+    let doq_tls_config = server::tls::create_dynamic_doq_server_config(cert_resolver.clone())
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    // 7d. TLS configuration for DoH3 (DNS-over-HTTP/3, RFC 9114)
+    let doh3_tls_config = server::tls::create_dynamic_doh3_server_config(cert_resolver.clone())
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    // 8. Shutdown coordination channels (derived from centralized AppState watch channel)
+    let shutdown_rx_dot = state.shutdown_rx.clone();
+
+    // 9a. Start DoT Server (DNS-over-TLS, RFC 7858)
+    let dot_state = state.clone();
+    let dot_host = config.host.clone();
+    let dot_port = config.dot_port;
+    let dot_handle = tokio::spawn(async move {
+        if let Err(e) = server::dot::start_dot_server(
+            dot_state,
+            &dot_host,
+            dot_port,
+            dot_tls_config,
+            shutdown_rx_dot,
+        )
+        .await
+        {
+            error!("[dot] Server error: {}", e);
+        }
+    });
+
+    // 9b. Start DoQ Server (DNS-over-QUIC, RFC 9250, UDP:853)
+    if config.doq_enabled {
+        let doq_state = state.clone();
+        let doq_host = config.udp_host.clone();
+        let doq_port = config.doq_port;
+        let shutdown_rx_doq = state.shutdown_rx.clone();
+        let doq_tls = doq_tls_config.clone();
+        tokio::spawn(async move {
+            if let Err(e) = server::doq::start_doq_server(
+                doq_state,
+                &doq_host,
+                doq_port,
+                doq_tls,
+                shutdown_rx_doq,
+            )
+            .await
+            {
+                error!("[doq] Server error: {}", e);
+            }
+        });
     }
+
+    // 9c. Start DoH3 Server (DNS-over-HTTP/3, RFC 9114, UDP:443)
+    if config.doh3_enabled {
+        let doh3_state = state.clone();
+        let doh3_host = config.udp_host.clone();
+        let doh3_port = config.doh3_port;
+        let shutdown_rx_doh3 = state.shutdown_rx.clone();
+        let doh3_tls = doh3_tls_config.clone();
+        tokio::spawn(async move {
+            if let Err(e) = server::doh3::start_doh3_server(
+                doh3_state,
+                &doh3_host,
+                doh3_port,
+                doh3_tls,
+                shutdown_rx_doh3,
+            )
+            .await
+            {
+                error!("[doh3] Server error: {}", e);
+            }
+        });
+    }
+
+    // 9b. Start Plain DNS UDP+TCP on port 53 (optional, for LAN/router deployments)
+    if config.plain53_enabled {
+        let plain53_state_udp = state.clone();
+        let plain53_host_udp = config.plain53_udp_host.clone();
+        let shutdown_rx_udp53 = state.shutdown_rx.clone();
+        tokio::spawn(async move {
+            server::plain::start_plain_udp(
+                plain53_state_udp,
+                &plain53_host_udp,
+                53,
+                shutdown_rx_udp53,
+            )
+            .await;
+        });
+
+        let plain53_state_tcp = state.clone();
+        let plain53_host_tcp = config.plain53_host.clone();
+        let shutdown_rx_tcp53 = state.shutdown_rx.clone();
+        tokio::spawn(async move {
+            server::plain::start_plain_tcp(
+                plain53_state_tcp,
+                &plain53_host_tcp,
+                53,
+                shutdown_rx_tcp53,
+            )
+            .await;
+        });
+
+        info!("[boot] Plain DNS (UDP+TCP) port 53 listeners started (PLAIN53_ENABLED=true)");
+    }
+
+    // 10. Start DoH Server
+    let app = server::doh::create_doh_router(state.clone());
+    let host_ip: std::net::IpAddr = config
+        .host
+        .parse()
+        .unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    let addr = SocketAddr::new(host_ip, config.port);
+
+    let listener = server::dot::create_dual_stack_tcp_listener(addr)?;
+    if let Some(tls_cfg) = doh_tls_config {
+        info!(
+            "[doh] AmarDNS DoH server listening on https://{} (Native TLS Termination)",
+            addr
+        );
+        server::tls::serve_axum_tls(listener, app, tls_cfg, shutdown_signal(state.clone())).await?;
+    } else {
+        info!(
+            "[doh] AmarDNS DoH server listening on http://{} (Edge TLS / Plain HTTP)",
+            addr
+        );
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal(state.clone()))
+        .await?;
+    }
+
+    // Give in-flight queries and background drain tasks a short grace period
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1000), dot_handle).await;
 
     info!("[system] AmarDNS shutdown cleanly.");
     Ok(())

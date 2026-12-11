@@ -6,17 +6,18 @@
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, VarInt};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
+use crate::dns::parser::build_servfail_response;
 use crate::state::AppState;
-use tower_service::Service;
 
 const DOH3_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DOH3_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DOH3_MAX_QUERY_SIZE: usize = u16::MAX as usize;
+const DOH3_MAX_QUERY_SIZE: usize = 4096;
 
 /// Builds a Quinn ServerConfig from a Rustls ServerConfig with DoH3 transport tuning.
 pub fn create_doh3_quinn_config(
@@ -29,17 +30,24 @@ pub fn create_doh3_quinn_config(
     transport.max_idle_timeout(Some(
         VarInt::from_u32(DOH3_IDLE_TIMEOUT.as_millis() as u32).into(),
     ));
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(32));
-    transport.stream_receive_window(VarInt::from_u32(65537));
-    transport.receive_window(VarInt::from_u32(128 * 1024));
-    transport.send_window(128 * 1024);
-    transport.datagram_receive_buffer_size(None);
-    server_config
-        .max_incoming(128)
-        .incoming_buffer_size(16384)
-        .incoming_buffer_size_total(512 * 1024);
+    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
+
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)
+}
+
+fn resolve_socket_addr(host: &str, port: u16) -> SocketAddr {
+    use std::net::ToSocketAddrs;
+    if let Ok(mut addrs) = format!("{}:{}", host, port).to_socket_addrs() {
+        if let Some(addr) = addrs.next() {
+            return addr;
+        }
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, port);
+    }
+    SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port)
 }
 
 /// Spawns the DoH3 (RFC 9114 / RFC 8484) listener on UDP port 443.
@@ -48,28 +56,45 @@ pub async fn start_doh3_server(
     bind_host: &str,
     port: u16,
     rustls_config: Arc<tokio_rustls::rustls::ServerConfig>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = create_doh3_quinn_config(rustls_config)?;
-    let endpoint = super::bind_quic_endpoint(bind_host, port, config)?;
-    serve_doh3(state, endpoint, shutdown_rx).await
-}
-
-pub async fn serve_doh3(
-    state: Arc<AppState>,
-    endpoint: Endpoint,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let bind_addr = endpoint.local_addr()?;
+    let quinn_config = create_doh3_quinn_config(rustls_config)?;
+
+    let bind_addr = resolve_socket_addr(bind_host, port);
+
+    let domain = if bind_addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+
+    if bind_addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    let _ = socket.set_reuse_address(true);
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    let _ = socket.set_reuse_port(true);
+    let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(8 * 1024 * 1024);
+    #[cfg(unix)]
+    let _ = socket.set_tos_v4(0xB8);
+    socket.set_nonblocking(true)?;
+    socket.bind(&socket2::SockAddr::from(bind_addr))?;
+
+    let std_socket: std::net::UdpSocket = socket.into();
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(quinn_config),
+        std_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+
     info!(
         "[doh3] AmarDNS DoH3 server listening on udp://{} (RFC 9114, ALPN: h3)",
         bind_addr
     );
-    let app = super::doh::create_doh_router(state.clone());
-    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(state.config.connection_limit()));
-    let streams = Arc::new(tokio::sync::Semaphore::new(
-        state.config.connection_limit() * 2,
-    ));
+    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(1024));
 
     loop {
         tokio::select! {
@@ -79,18 +104,16 @@ pub async fn serve_doh3(
                         let permit = match conn_limiter.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
-                                incoming.refuse();
+                                warn!("[doh3] Max concurrent DoH3 connections (1024) reached; shedding incoming connection");
                                 continue;
                             }
                         };
                         let state = state.clone();
-                        let app = app.clone();
-                        let streams = streams.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             match incoming.await {
                                 Ok(conn) => {
-                                    handle_doh3_connection(state, app, conn, streams).await;
+                                    handle_doh3_connection(state, conn).await;
                                 }
                                 Err(e) => {
                                     debug!("[doh3] Handshake failed: {}", e);
@@ -102,7 +125,7 @@ pub async fn serve_doh3(
                 }
             }
             changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+                if changed.is_ok() && *shutdown_rx.borrow() {
                     info!("[doh3] Shutting down DoH3 listener gracefully...");
                     endpoint.close(0u32.into(), b"server shutdown");
                     break;
@@ -117,25 +140,16 @@ pub async fn serve_doh3(
 }
 
 /// Handles an established QUIC connection using HTTP/3.
-async fn handle_doh3_connection(
-    state: Arc<AppState>,
-    app: axum::Router,
-    conn: quinn::Connection,
-    streams: Arc<tokio::sync::Semaphore>,
-) {
-    let client_ip = conn.remote_address().ip().to_canonical();
+async fn handle_doh3_connection(state: Arc<AppState>, conn: quinn::Connection) {
+    let client_ip = conn.remote_address().ip();
 
     if !state.check_rate_limit(client_ip, None) {
         conn.close(0x01u32.into(), b"rate limit exceeded");
         return;
     }
 
-    let h3_conn = h3_quinn::Connection::new(conn.clone());
-    let mut server = match h3::server::builder()
-        .max_field_section_size(16384)
-        .build(h3_conn)
-        .await
-    {
+    let h3_conn = h3_quinn::Connection::new(conn);
+    let mut server = match h3::server::Connection::new(h3_conn).await {
         Ok(s) => s,
         Err(e) => {
             debug!(
@@ -149,28 +163,17 @@ async fn handle_doh3_connection(
     loop {
         match server.accept().await {
             Ok(Some(resolver)) => {
-                let Ok(permit) = streams.clone().try_acquire_owned() else {
-                    conn.close(0x107u32.into(), b"HTTP/3 request capacity reached");
-                    break;
-                };
-                let app = app.clone();
-                let peer = conn.remote_address();
+                let state_c = state.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let request = async {
                         match resolver.resolve_request().await {
                             Ok((req, stream)) => {
-                                handle_doh3_request(app, req, stream, peer).await;
+                                handle_doh3_request(state_c, req, stream, client_ip).await;
                             }
-                            Err(error) => {
-                                debug!("[doh3] Request read failed for {client_ip}: {error}")
-                            }
+                            Err(error) => debug!("[doh3] Request read failed for {client_ip}: {error}"),
                         }
                     };
-                    if tokio::time::timeout(DOH3_REQUEST_TIMEOUT, request)
-                        .await
-                        .is_err()
-                    {
+                    if tokio::time::timeout(DOH3_REQUEST_TIMEOUT, request).await.is_err() {
                         debug!("[doh3] Request timed out for {client_ip}");
                     }
                 });
@@ -186,80 +189,157 @@ async fn handle_doh3_connection(
 
 /// Handles an incoming HTTP/3 request for /dns-query or JSON API.
 async fn handle_doh3_request<S>(
-    mut app: axum::Router,
-    mut req: http::Request<()>,
+    state: Arc<AppState>,
+    req: http::Request<()>,
     mut stream: h3::server::RequestStream<S, Bytes>,
-    peer: std::net::SocketAddr,
+    client_ip: std::net::IpAddr,
 ) where
     S: h3::quic::BidiStream<Bytes>,
 {
-    let path = req.uri().path();
-    if !matches!(path, "/" | "/dns-query" | "/resolve") {
+    let authority = req.uri().authority().map(|authority| authority.as_str());
+    let host = authority.or_else(|| {
+        req.headers().get(http::header::HOST).and_then(|value| value.to_str().ok())
+    });
+    if !state.config.is_host_allowed(host) {
         let mut response = http::Response::new(());
         *response.status_mut() = http::StatusCode::NOT_FOUND;
         let _ = stream.send_response(response).await;
         let _ = stream.finish().await;
         return;
     }
-    if path == "/" {
-        let mut parts = req.uri().clone().into_parts();
-        let query = req
-            .uri()
-            .query()
-            .map(|q| format!("/dns-query?{q}"))
-            .unwrap_or_else(|| "/dns-query".into());
-        let Ok(path) = query.parse() else {
-            return;
-        };
-        parts.path_and_query = Some(path);
-        let Ok(uri) = http::Uri::from_parts(parts) else {
-            return;
-        };
-        *req.uri_mut() = uri;
-    }
-    *req.version_mut() = http::Version::HTTP_3;
-    req.extensions_mut()
-        .insert(axum::extract::ConnectInfo(peer));
-    let mut body = Vec::new();
-    loop {
-        match stream.recv_data().await {
-            Ok(Some(mut chunk)) => {
-                let length = chunk.remaining();
-                if length > DOH3_MAX_QUERY_SIZE - body.len() {
-                    let mut response = http::Response::new(());
-                    *response.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
-                    let _ = stream.send_response(response).await;
-                    let _ = stream.finish().await;
-                    return;
-                }
-                body.extend_from_slice(&chunk.copy_to_bytes(length));
-            }
-            Ok(None) => break,
-            Err(_) => return,
+
+    let path = req.uri().path();
+    let method = req.method();
+
+    // Check CORS OPTIONS request
+    if method == http::Method::OPTIONS {
+        if let Ok(resp) = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header("access-control-allow-origin", "*")
+            .header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .header("access-control-allow-headers", "content-type, accept")
+            .header("access-control-max-age", "86400")
+            .body(())
+        {
+            let _ = stream.send_response(resp).await;
+            let _ = stream.finish().await;
         }
-    }
-    let Ok(response) = app.call(req.map(|_| axum::body::Body::from(body))).await;
-    let (mut parts, body) = response.into_parts();
-    parts.version = http::Version::HTTP_3;
-    for header in [
-        http::header::CONNECTION,
-        http::header::TRANSFER_ENCODING,
-        http::header::UPGRADE,
-    ] {
-        parts.headers.remove(header);
-    }
-    let Ok(body) = axum::body::to_bytes(body, 1024 * 1024).await else {
         return;
-    };
-    if stream
-        .send_response(http::Response::from_parts(parts, ()))
-        .await
-        .is_ok()
-    {
-        if !body.is_empty() {
-            let _ = stream.send_data(body).await;
+    }
+
+    let is_dns_query = path == "/dns-query" || path == "/";
+
+    if is_dns_query {
+        let private = state.is_private_mode.load(std::sync::atomic::Ordering::Relaxed);
+        if private
+            && !crate::security::auth::check_auth(&state, None, req.headers(), "/dns-query")
+                .is_view_or_admin()
+        {
+            let mut response = http::Response::new(());
+            *response.status_mut() = http::StatusCode::FORBIDDEN;
+            let _ = stream.send_response(response).await;
+            let _ = stream.finish().await;
+            return;
         }
-        let _ = stream.finish().await;
+
+        let query_wire = if method == http::Method::POST {
+            let mut body = Vec::new();
+            loop {
+                match stream.recv_data().await {
+                    Ok(Some(mut chunk)) => {
+                        if chunk.remaining() > DOH3_MAX_QUERY_SIZE - body.len() {
+                            let mut response = http::Response::new(());
+                            *response.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
+                            let _ = stream.send_response(response).await;
+                            let _ = stream.finish().await;
+                            return;
+                        }
+                        let len = chunk.remaining();
+                        body.extend_from_slice(&chunk.copy_to_bytes(len));
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            body
+        } else if method == http::Method::GET {
+            // Read ?dns= parameter
+            let query_str = req.uri().query().unwrap_or("");
+            let mut dns_b64 = None;
+            for part in query_str.split('&') {
+                if let Some(val) = part.strip_prefix("dns=") {
+                    dns_b64 = Some(val);
+                    break;
+                }
+            }
+            if let Some(val) = dns_b64 {
+                // Decode URL-safe base64
+                crate::server::base64::b64url_decode(val).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if query_wire.is_empty() || query_wire.len() > DOH3_MAX_QUERY_SIZE {
+            if let Ok(resp) = http::Response::builder()
+                .status(http::StatusCode::BAD_REQUEST)
+                .header(http::header::CONTENT_TYPE, "text/plain")
+                .body(())
+            {
+                let _ = stream.send_response(resp).await;
+                let _ = stream
+                    .send_data(Bytes::from("Invalid DNS query wire payload length\n"))
+                    .await;
+                let _ = stream.finish().await;
+            }
+            return;
+        }
+
+        // Process DNS query through unified pipeline
+        let resp_bytes = if !state.check_rate_limit(client_ip, None) {
+            build_servfail_response(&query_wire)
+        } else {
+            let (response, _, _, _) = crate::server::doh::process_dns_wire_packet_full(
+                state.clone(),
+                &query_wire,
+                client_ip,
+                None,
+                "DoH3",
+            )
+            .await;
+            response
+        };
+
+        if let Ok(resp) = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .header(
+                http::header::CACHE_CONTROL,
+                if private { "private, no-store" } else { "public, max-age=60" },
+            )
+            .header("access-control-allow-origin", "*")
+            .body(())
+        {
+            if stream.send_response(resp).await.is_ok() {
+                let _ = stream.send_data(Bytes::from(resp_bytes)).await;
+                let _ = stream.finish().await;
+            }
+        }
+    } else {
+        // Fallback for non-DNS queries on HTTP/3 port
+        if let Ok(resp) = http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .header(http::header::CONTENT_TYPE, "text/plain")
+            .body(())
+        {
+            let _ = stream.send_response(resp).await;
+            let _ = stream
+                .send_data(Bytes::from("AmarDNS HTTP/3 Edge (RFC 9114)\n"))
+                .await;
+            let _ = stream.finish().await;
+        }
     }
 }
 

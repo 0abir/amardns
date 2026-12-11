@@ -327,14 +327,8 @@ pub fn check_auth(
     let master_key = &state.config.dns_master_key;
     let mut session = None;
     let mut view = None;
-    if let Some(cookie) = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-    {
-        for (name, value) in cookie
-            .split(';')
-            .filter_map(|part| part.trim().split_once('='))
-        {
+    if let Some(cookie) = headers.get(header::COOKIE).and_then(|value| value.to_str().ok()) {
+        for (name, value) in cookie.split(';').filter_map(|part| part.trim().split_once('=')) {
             match name {
                 "amardns_admin_session" => session = Some(value),
                 "amardns_view_session" => view = Some(value),
@@ -344,17 +338,13 @@ pub fn check_auth(
     }
     let token = extract_auth_candidate(key_param, headers);
     if let Some(explicit) = extract_auth_candidate(None, headers)
-        && !master_key.is_empty()
-        && constant_time_eq_str(&explicit, master_key)
+        && !master_key.is_empty() && constant_time_eq_str(&explicit, master_key)
     {
         return AuthRole::Admin;
     }
     let browser_request = matches!(path, "/" | "/dashboard" | "/api/logs/stream")
-        || headers
-            .get("x-amardns-session")
-            .is_some_and(|value| value == "1");
-    if browser_request
-        && let Some(session) = session
+        || headers.get("x-amardns-session").is_some_and(|value| value == "1");
+    if browser_request && let Some(session) = session
         && verify_admin_token(session, master_key)
         && !state.is_token_revoked(session, u64::from_str_radix(&session[..8], 16).unwrap_or(0))
     {
@@ -653,14 +643,8 @@ mod tests {
             AuthRole::None
         );
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            "Bearer secret_master_key".parse().unwrap(),
-        );
-        assert_eq!(
-            check_auth(&state, None, &headers, "/api/console/exec"),
-            AuthRole::Admin
-        );
+        headers.insert(header::AUTHORIZATION, "Bearer secret_master_key".parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/api/console/exec"), AuthRole::Admin);
     }
 
     #[test]
@@ -670,43 +654,19 @@ mod tests {
         config.dns_token_secret = "secret_token_key".to_string();
         let state = AppState::new(config);
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            "amardns_token=secret_master_key".parse().unwrap(),
-        );
-        assert_eq!(
-            check_auth(&state, None, &headers, "/dashboard"),
-            AuthRole::None
-        );
+        headers.insert(header::COOKIE, "amardns_token=secret_master_key".parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::None);
 
         let admin = generate_admin_token(&state.config.dns_master_key, 900);
-        headers.insert(
-            header::COOKIE,
-            format!("amardns_admin_session={admin}").parse().unwrap(),
-        );
-        assert_eq!(
-            check_auth(&state, None, &headers, "/dashboard"),
-            AuthRole::Admin
-        );
-        assert_eq!(
-            check_auth(&state, None, &headers, "/api/system/update"),
-            AuthRole::None
-        );
+        headers.insert(header::COOKIE, format!("amardns_admin_session={admin}").parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::Admin);
+        assert_eq!(check_auth(&state, None, &headers, "/api/system/update"), AuthRole::None);
         headers.insert("x-amardns-session", "1".parse().unwrap());
-        assert_eq!(
-            check_auth(&state, None, &headers, "/api/system/update"),
-            AuthRole::Admin
-        );
+        assert_eq!(check_auth(&state, None, &headers, "/api/system/update"), AuthRole::Admin);
 
         let view = generate_hmac_token(&state.config.dns_token_secret, "/dashboard", 900);
-        headers.insert(
-            header::COOKIE,
-            format!("amardns_view_session={view}").parse().unwrap(),
-        );
-        assert_eq!(
-            check_auth(&state, None, &headers, "/dashboard"),
-            AuthRole::View
-        );
+        headers.insert(header::COOKIE, format!("amardns_view_session={view}").parse().unwrap());
+        assert_eq!(check_auth(&state, None, &headers, "/dashboard"), AuthRole::View);
     }
 
     #[test]

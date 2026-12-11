@@ -8,33 +8,14 @@ pub(crate) fn builder() -> reqwest::ClientBuilder {
 pub fn install_tls_provider() {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
-        #[cfg(feature = "hybrid-tls")]
-        if hybrid_tls_requested() {
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
-                .install_default()
-                .expect("HYBRID_TLS requires installing the selected provider before TLS initialization");
-            return;
-        }
-        #[allow(deprecated, reason = "ring is the classical TLS provider")]
+        // Keep the existing ring backend for the shared HTTP, TLS, and QUIC configuration.
+        #[allow(deprecated, reason = "ring remains the configured crypto backend")]
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     });
 }
 
-pub fn hybrid_tls_requested() -> bool {
-    std::env::var("HYBRID_TLS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-pub(crate) async fn bounded_text(response: reqwest::Response, limit: usize) -> Option<String> {
-    String::from_utf8(bounded_bytes(response, limit).await?).ok()
-}
-
-pub(crate) async fn bounded_bytes(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> Option<Vec<u8>> {
-    if !response.status().is_success()
-        || response.content_length().is_some_and(|n| n > limit as u64)
-    {
+pub(crate) async fn bounded_text(mut response: reqwest::Response, limit: usize) -> Option<String> {
+    if !response.status().is_success() || response.content_length().is_some_and(|n| n > limit as u64) {
         return None;
     }
     let mut data = Vec::new();
@@ -44,7 +25,7 @@ pub(crate) async fn bounded_bytes(
         }
         data.extend_from_slice(&chunk);
     }
-    Some(data)
+    String::from_utf8(data).ok()
 }
 
 /// Stream LF-delimited feed records without retaining the full response.
@@ -85,10 +66,7 @@ pub(crate) async fn for_each_feed_line(
             }
         }
     }
-    if !skip_line
-        && !line.is_empty()
-        && let Ok(text) = std::str::from_utf8(&line)
-    {
+    if !skip_line && !line.is_empty() && let Ok(text) = std::str::from_utf8(&line) {
         consume(text.trim_end_matches('\r'));
     }
     Ok(())
@@ -106,10 +84,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
             let _ = socket.read(&mut request).await.unwrap();
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             socket.write_all(headers.as_bytes()).await.unwrap();
             for chunk in body.chunks(137) {
                 if socket.write_all(chunk).await.is_err() {
@@ -117,13 +92,7 @@ mod tests {
                 }
             }
         });
-        builder()
-            .build()
-            .unwrap()
-            .get(format!("http://{address}"))
-            .send()
-            .await
-            .unwrap()
+        builder().build().unwrap().get(format!("http://{address}")).send().await.unwrap()
     }
 
     #[tokio::test]
@@ -133,16 +102,9 @@ mod tests {
         bytes.extend_from_slice(b"\nlast.example");
         let limit = bytes.len();
         let mut names = Vec::new();
-        for_each_feed_line(feed_response(bytes.clone()).await, limit, |line| {
-            names.push(line.to_owned())
-        })
-        .await
-        .unwrap();
+        for_each_feed_line(feed_response(bytes.clone()).await, limit, |line| names.push(line.to_owned()))
+            .await.unwrap();
         assert_eq!(names, ["first.example", "last.example"]);
-        assert!(
-            for_each_feed_line(feed_response(bytes).await, limit - 1, |_| {})
-                .await
-                .is_err()
-        );
+        assert!(for_each_feed_line(feed_response(bytes).await, limit - 1, |_| {}).await.is_err());
     }
 }

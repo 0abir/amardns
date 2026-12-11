@@ -68,7 +68,7 @@ jobs:
 
       - name: Install cargo-fuzz
         if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
+        run: cargo install cargo-fuzz --locked
 
       - name: Ensure cargo-fuzz in PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -100,12 +100,9 @@ jobs:
 
       - name: Determine fuzzing duration
         id: duration
-        env:
-          REQUESTED_DURATION: ${{ inputs.duration_seconds }}
         run: |
-          if [[ -n "$REQUESTED_DURATION" ]]; then
-            [[ "$REQUESTED_DURATION" =~ ^[1-9][0-9]{0,3}$ ]] && (( REQUESTED_DURATION <= 3600 )) || exit 1
-            echo "seconds=$REQUESTED_DURATION" >> "$GITHUB_OUTPUT"
+          if [ -n "${{ inputs.duration_seconds }}" ]; then
+            echo "seconds=${{ inputs.duration_seconds }}" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "push" ]; then
             # Fast smoke fuzzing for PR & commit quality gates (60 seconds per target)
             echo "seconds=60" >> "$GITHUB_OUTPUT"

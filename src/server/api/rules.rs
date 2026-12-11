@@ -116,28 +116,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 pub(super) fn persistence_error(error: std::io::Error) -> Response {
     tracing::error!(%error, "Could not persist DNS policy change");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"ok": false, "error": "Could not persist DNS policy change"})),
-    )
-        .into_response()
-}
-
-fn rule_request_error(payload: &DomainReq) -> Option<Response> {
-    let count =
-        usize::from(payload.domain.is_some()) + payload.domains.as_ref().map_or(0, Vec::len);
-    if count > 2048
-        || payload
-            .reason
-            .as_ref()
-            .is_some_and(|reason| reason.len() > 256)
-    {
-        Some((StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({
-            "ok": false, "error": "Rule requests allow 2048 domains and 256 bytes per reason"
-        }))).into_response())
-    } else {
-        None
-    }
+    (StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"ok": false, "error": "Could not persist DNS policy change"}))).into_response()
 }
 
 fn pending_rules(
@@ -148,11 +128,7 @@ fn pending_rules(
     let mut added = Vec::new();
     let mut skipped = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for raw in payload
-        .domain
-        .iter()
-        .chain(payload.domains.iter().flatten())
-    {
+    for raw in payload.domain.iter().chain(payload.domains.iter().flatten()) {
         match sanitize(raw) {
             Ok(clean) if already_exists(&clean) || !seen.insert(clean.clone()) => {
                 skipped.push(format!("{clean} already exists"));
@@ -189,18 +165,22 @@ pub async fn handle_get_blocklist(
         ).into_response();
     }
 
-    let domains: Vec<_> = state
-        .custom_blocklist
-        .read()
+    let guard = state.custom_blocklist.read();
+    let domains: Vec<serde_json::Value> = guard
         .values()
         .take(1000)
-        .cloned()
+        .map(|entry| {
+            serde_json::json!({
+                "domain": entry.domain,
+                "reason": entry.reason,
+                "source": entry.source,
+                "tag": entry.tag,
+                "auto": entry.auto,
+                "createdAt": entry.created_at
+            })
+        })
         .collect();
-    let mut observed: Vec<_> = state.observed_blocks.read().values().cloned().collect();
-    observed.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.created_at));
-    observed.truncate(1000);
-    Json(serde_json::json!({ "ok": true, "domains": domains, "observed": observed }))
-        .into_response()
+    Json(serde_json::json!({ "ok": true, "domains": domains })).into_response()
 }
 
 pub async fn add_blocklist(
@@ -240,60 +220,46 @@ pub async fn handle_add_blocklist(
             Json(serde_json::json!({ "ok": false, "error": "Forbidden: Generated tokens are view-only. No changes can be made." })),
         ).into_response();
     }
-    if let Some(response) = rule_request_error(&payload) {
-        return response;
-    }
 
     let (added, skipped) = {
         let mut rules = state.custom_blocklist.write();
-        let (domains, skipped) = pending_rules(
-            &payload,
-            crate::security::sanitizer::sanitize_domain,
-            |domain| rules.contains_key(domain),
-        );
-        let created_at = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_domain, |domain| rules.contains_key(domain));
+        let created_at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let entries: Vec<_> = domains
             .into_iter()
             .map(|domain| crate::state::BlockEntry {
                 domain,
-                reason: payload
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "manual".to_owned()),
-                source: "manual".into(),
-                tag: "MANUAL".into(),
+                reason: payload.reason.clone().unwrap_or_else(|| "manual".to_string()),
+                source: "manual".to_string(),
+                tag: "MANUAL".to_string(),
                 auto: false,
                 created_at,
             })
             .collect();
-        if let Err(error) = state.wal.add_block_entries(&entries) {
+        if !entries.is_empty()
+            && let Err(error) = state.wal.add_block_entries(&entries)
+        {
             return persistence_error(error);
         }
         let added = entries.len();
-        rules.extend(
-            entries
-                .into_iter()
-                .map(|entry| (entry.domain.clone(), entry)),
-        );
+        for entry in entries {
+            rules.insert(entry.domain.clone(), entry);
+        }
         (added, skipped)
     };
     state.flush_all_caches().await;
 
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/blocklist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("blocklist_added", &format!("Added {} domain(s)", added));
     Json(serde_json::json!({
-        "peerError": peer_error, "ok": true,
+        "ok": true,
         "added": added,
         "skipped": skipped
     }))
@@ -359,18 +325,15 @@ pub async fn handle_delete_blocklist(
         rules.remove(&clean);
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::DELETE,
         "/api/blocklist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("blocklist_removed", &clean);
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true, "domain": clean }))
-        .into_response()
+    Json(serde_json::json!({ "ok": true, "domain": clean })).into_response()
 }
 
 pub async fn clear_blocklist(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -413,17 +376,15 @@ pub async fn handle_clear_blocklist(
         rules.clear();
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/blocklist/clear",
         None,
-    )
-    .await
-    .err();
+    );
     state.log_action("blocklist_cleared", "admin");
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true })).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ── Whitelist Handlers ──────────────────────────────────────────────────────
@@ -453,13 +414,7 @@ pub async fn handle_get_whitelist(
         ).into_response();
     }
     let list: Vec<String> = state.custom_whitelist.read().iter().cloned().collect();
-    let hits: Vec<_> = state
-        .recent_whitelist_hits
-        .read()
-        .iter()
-        .rev()
-        .cloned()
-        .collect();
+    let hits: Vec<_> = state.recent_whitelist_hits.read().iter().rev().cloned().collect();
     Json(serde_json::json!({ "ok": true, "domains": list, "recentHits": hits })).into_response()
 }
 
@@ -500,17 +455,11 @@ pub async fn handle_add_whitelist(
             Json(serde_json::json!({ "ok": false, "error": "Forbidden: Generated tokens are view-only. No changes can be made." })),
         ).into_response();
     }
-    if let Some(response) = rule_request_error(&payload) {
-        return response;
-    }
 
     let (added_domains, skipped) = {
         let mut rules = state.custom_whitelist.write();
-        let (domains, skipped) = pending_rules(
-            &payload,
-            crate::security::sanitizer::sanitize_domain,
-            |domain| rules.contains(domain),
-        );
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_domain, |domain| rules.contains(domain));
         if !domains.is_empty()
             && let Err(error) = state.wal.add_rules("W", domains.iter().map(String::as_str))
         {
@@ -525,18 +474,16 @@ pub async fn handle_add_whitelist(
         state.cache.invalidate_negative(dom).await;
     }
 
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/whitelist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("whitelist_added", &format!("Added {} domain(s)", added));
     Json(serde_json::json!({
-        "peerError": peer_error, "ok": true,
+        "ok": true,
         "added": added,
         "skipped": skipped
     }))
@@ -602,18 +549,15 @@ pub async fn handle_delete_whitelist(
         rules.remove(&clean);
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::DELETE,
         "/api/whitelist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("whitelist_removed", &clean);
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true, "domain": clean }))
-        .into_response()
+    Json(serde_json::json!({ "ok": true, "domain": clean })).into_response()
 }
 
 pub async fn clear_whitelist(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -656,17 +600,15 @@ pub async fn handle_clear_whitelist(
         rules.clear();
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/whitelist/clear",
         None,
-    )
-    .await
-    .err();
+    );
     state.log_action("whitelist_cleared", "admin");
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true })).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ── Bypasslist Handlers ─────────────────────────────────────────────────────
@@ -736,21 +678,13 @@ pub async fn handle_add_bypasslist(
             Json(serde_json::json!({ "ok": false, "error": "Forbidden: Generated tokens are view-only. No changes can be made." })),
         ).into_response();
     }
-    if let Some(response) = rule_request_error(&payload) {
-        return response;
-    }
 
     let (added_domains, skipped) = {
         let mut rules = state.custom_bypasslist.write();
-        let (domains, skipped) = pending_rules(
-            &payload,
-            crate::security::sanitizer::sanitize_bypass_domain,
-            |domain| rules.contains(domain),
-        );
+        let (domains, skipped) = pending_rules(&payload,
+            crate::security::sanitizer::sanitize_bypass_domain, |domain| rules.contains(domain));
         if !domains.is_empty()
-            && let Err(error) = state
-                .wal
-                .add_rules("BP", domains.iter().map(String::as_str))
+            && let Err(error) = state.wal.add_rules("BP", domains.iter().map(String::as_str))
         {
             return persistence_error(error);
         }
@@ -763,18 +697,16 @@ pub async fn handle_add_bypasslist(
         state.cache.invalidate_negative(dom).await;
     }
 
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/bypasslist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("bypasslist_added", &format!("Added {} domain(s)", added));
     Json(serde_json::json!({
-        "peerError": peer_error, "ok": true,
+        "ok": true,
         "added": added,
         "skipped": skipped
     }))
@@ -840,18 +772,15 @@ pub async fn handle_delete_bypasslist(
         rules.remove(&clean);
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::DELETE,
         "/api/bypasslist",
         Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
+    );
     state.log_action("bypasslist_removed", &clean);
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true, "domain": clean }))
-        .into_response()
+    Json(serde_json::json!({ "ok": true, "domain": clean })).into_response()
 }
 
 pub async fn clear_bypasslist(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -894,17 +823,15 @@ pub async fn handle_clear_bypasslist(
         rules.clear();
     }
     state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
+    broadcast_peer_sync(
         headers,
-        &state.config,
+        &state.config.dns_master_key,
         reqwest::Method::POST,
         "/api/bypasslist/clear",
         None,
-    )
-    .await
-    .err();
+    );
     state.log_action("bypasslist_cleared", "admin");
-    Json(serde_json::json!({ "peerError": peer_error, "ok": true })).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ── Auto-Block Handlers ─────────────────────────────────────────────────────
@@ -944,57 +871,32 @@ pub async fn handle_add_auto_block(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "ok": false, "error": "Forbidden: Generated tokens are view-only. No changes can be made." }))).into_response();
     }
 
-    if let Some(response) = rule_request_error(&payload) {
-        return response;
-    }
-    let clean = match payload
-        .domain
-        .as_deref()
-        .ok_or("Missing domain")
-        .and_then(crate::security::sanitizer::sanitize_domain)
-    {
-        Ok(domain) => domain,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok":false,"error":error})),
-            )
-                .into_response();
-        }
-    };
-    {
-        let mut rules = state.custom_blocklist.write();
-        let entry = crate::state::BlockEntry {
-            domain: clean.clone(),
-            reason: payload
-                .reason
-                .clone()
-                .unwrap_or_else(|| "ai_auto_block".into()),
-            source: "ai".into(),
-            tag: "AI".into(),
-            auto: true,
-            created_at: SystemTime::now()
+    if let Some(ref raw) = payload.domain {
+        if let Ok(clean) = crate::security::sanitizer::sanitize_domain(raw) {
+            let now = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_millis() as u64,
-        };
-        if let Err(error) = state.wal.add_block_entries(std::slice::from_ref(&entry)) {
-            return persistence_error(error);
+                .as_millis() as u64;
+            let entry = crate::state::BlockEntry {
+                domain: clean.clone(),
+                reason: payload
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "ai_auto_block".to_string()),
+                source: "ai".to_string(),
+                tag: "AI".to_string(),
+                auto: true,
+                created_at: now,
+            };
+            let mut rules = state.custom_blocklist.write();
+            if let Err(error) = state.wal.add_block_entries(std::slice::from_ref(&entry)) {
+                return persistence_error(error);
+            }
+            rules.insert(clean.clone(), entry);
+            state.log_action("auto_block_added", &clean);
         }
-        rules.insert(clean.clone(), entry);
     }
-    state.log_action("auto_block_added", &clean);
-    state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
-        headers,
-        &state.config,
-        reqwest::Method::POST,
-        "/api/auto-block",
-        Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
-    Json(serde_json::json!({ "ok": true, "peerError": peer_error })).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 pub async fn delete_auto_block(
@@ -1032,43 +934,17 @@ pub async fn handle_delete_auto_block(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "ok": false, "error": "Forbidden: Generated tokens are view-only. No changes can be made." }))).into_response();
     }
 
-    if let Some(response) = rule_request_error(&payload) {
-        return response;
-    }
-    let clean = match payload
-        .domain
-        .as_deref()
-        .ok_or("Missing domain")
-        .and_then(crate::security::sanitizer::sanitize_domain)
-    {
-        Ok(domain) => domain,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok":false,"error":error})),
-            )
-                .into_response();
+    if let Some(ref raw) = payload.domain {
+        if let Ok(clean) = crate::security::sanitizer::sanitize_domain(raw) {
+            let mut rules = state.custom_blocklist.write();
+            if let Err(error) = state.wal.remove_rules("B", [clean.as_str()]) {
+                return persistence_error(error);
+            }
+            rules.remove(&clean);
+            state.log_action("auto_block_removed", &clean);
         }
-    };
-    {
-        let mut rules = state.custom_blocklist.write();
-        if let Err(error) = state.wal.remove_rules("B", [clean.as_str()]) {
-            return persistence_error(error);
-        }
-        rules.remove(&clean);
-        state.log_action("auto_block_removed", &clean);
     }
-    state.flush_all_caches().await;
-    let peer_error = broadcast_peer_sync(
-        headers,
-        &state.config,
-        reqwest::Method::DELETE,
-        "/api/auto-block",
-        Some(serde_json::json!(payload)),
-    )
-    .await
-    .err();
-    Json(serde_json::json!({ "ok": true, "peerError": peer_error })).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ── Heatmap Handlers ────────────────────────────────────────────────────────
@@ -1346,8 +1222,6 @@ fn handle_get_schedule(state: &AppState) -> Response {
 
 #[derive(Deserialize)]
 pub struct AddScheduleReq {
-    #[serde(default)]
-    pub id: Option<u64>,
     pub domain: String,
     #[serde(rename = "startHour")]
     pub start_hour: u8,
@@ -1372,14 +1246,10 @@ pub async fn add_schedule(
         )
             .into_response();
     }
-    handle_add_schedule(&state, &headers, body).await
+    handle_add_schedule(&state, body)
 }
 
-async fn handle_add_schedule(
-    state: &AppState,
-    headers: &HeaderMap,
-    body: AddScheduleReq,
-) -> Response {
+fn handle_add_schedule(state: &AppState, body: AddScheduleReq) -> Response {
     let clean_domain = match crate::security::sanitizer::sanitize_domain(&body.domain) {
         Ok(d) => d,
         Err(err) => {
@@ -1390,14 +1260,10 @@ async fn handle_add_schedule(
                 .into_response();
         }
     };
-    if body.start_hour > 23
-        || body.end_hour > 23
-        || !(-12..=14).contains(&body.tz_offset)
-        || body.reason.len() > 256
-    {
+    if body.start_hour > 23 || body.end_hour > 23 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok":false,"error":"Invalid hours, UTC offset or reason length"})),
+            Json(serde_json::json!({"ok":false,"error":"Hours must be 0-23"})),
         )
             .into_response();
     }
@@ -1406,33 +1272,19 @@ async fn handle_add_schedule(
     } else {
         body.reason
     };
-    // Use a JSON-safe id consistently on every peer, including concurrent creates on different nodes.
     const MAX_ID: u64 = (1 << 53) - 1;
-    let id = if headers.get("x-peer-sync").is_some_and(|h| h == "1") {
-        match body.id.filter(|id| (1..=MAX_ID).contains(id)) {
-            Some(id) => id,
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"ok":false,"error":"Missing peer schedule ID"})),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        let mut bytes = [0; 8];
-        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-        (u64::from_be_bytes(bytes) & MAX_ID).max(1)
-    };
+    let mut bytes = [0; 8];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let id = (u64::from_be_bytes(bytes) & MAX_ID).max(1);
     let rule = crate::security::schedule::ScheduleRule {
         id,
         domain_pattern: clean_domain.clone(),
         start_hour: body.start_hour,
         end_hour: body.end_hour,
         tz_offset_hours: body.tz_offset,
-        reason: reason.clone(),
+        reason,
         created_at: SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1451,11 +1303,8 @@ async fn handle_add_schedule(
         }
         return persistence_error(error);
     }
-    let peer_error = broadcast_peer_sync(headers, &state.config, reqwest::Method::POST, "/api/schedule",
-        Some(serde_json::json!({"id": id, "domain": clean_domain, "startHour": body.start_hour, "endHour": body.end_hour,
-            "tzOffset": body.tz_offset, "reason":reason}))).await.err();
     Json(serde_json::json!({
-        "peerError": peer_error, "ok": true,
+        "ok": true,
         "id": id,
         "domain": clean_domain,
         "startHour": body.start_hour,
@@ -1479,7 +1328,7 @@ pub async fn delete_schedule(
         )
             .into_response();
     }
-    handle_delete_schedule(&state, &headers, id).await
+    handle_delete_schedule(&state, id)
 }
 
 pub async fn delete_schedule_key(
@@ -1495,25 +1344,16 @@ pub async fn delete_schedule_key(
         )
             .into_response();
     }
-    handle_delete_schedule(&state, &headers, id).await
+    handle_delete_schedule(&state, id)
 }
 
-async fn handle_delete_schedule(state: &AppState, headers: &HeaderMap, id: u64) -> Response {
+fn handle_delete_schedule(state: &AppState, id: u64) -> Response {
     let removed = match state.schedule_store.remove_rule(id, &state.wal) {
         Ok(removed) => removed,
         Err(error) => return persistence_error(error),
     };
-    let peer_error = broadcast_peer_sync(
-        headers,
-        &state.config,
-        reqwest::Method::DELETE,
-        &format!("/api/schedule/{id}"),
-        None,
-    )
-    .await
-    .err();
     Json(serde_json::json!({
-        "ok": true, "removed": removed, "peerError": peer_error,
+        "ok": removed,
         "id": id,
         "message": if removed { "Rule removed" } else { "Rule not found" }
     }))
