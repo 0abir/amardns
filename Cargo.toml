@@ -25,7 +25,7 @@ http = "1.0"
 
 # QUIC & HTTP/3 for DoQ (RFC 9250) and DoH3 (RFC 9114)
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
-h3 = "0.0.8"
+h3 = "0.0.9"
 h3-quinn = "0.0.10"
 
 # DNS Protocol wire handling: custom zero-GC RFC 1035 parser (src/dns/parser.rs)
